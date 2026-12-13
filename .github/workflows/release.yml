@@ -37,7 +37,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libportaudio2 libsndfile1 libpulse0
       - name: Mac OpenMP library (XGBoost needs it)
         if: runner.os == 'macOS'
-        run: brew install libomp
+        run: pip install zstandard && python packaging/mac/libomp.py
       - run: pip install --prefer-binary -r requirements.txt -r requirements-addons.txt
       - run: python -m unittest discover -s tests
 
@@ -63,7 +63,7 @@ jobs:
       - name: Mac audio helper, and allow audio recording on this build machine
         if: runner.os == 'macOS'
         run: |
-          brew install libomp
+          pip install zstandard && python packaging/mac/libomp.py
           swiftc -O -target "$(uname -m)-apple-macos14.2" -framework CoreAudio -framework AudioToolbox -framework Foundation -o packaging/mac/audiotap packaging/mac/audiotap.swift
           NOW=$(date +%s)
           for DB in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
@@ -103,7 +103,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libportaudio2 libsndfile1 libpulse0 libfuse2
       - name: Mac OpenMP library (XGBoost needs it; PyInstaller copies it into the app)
         if: runner.os == 'macOS'
-        run: brew install libomp
+        run: pip install zstandard && python packaging/mac/libomp.py
       - name: Install
         shell: bash
         run: |
