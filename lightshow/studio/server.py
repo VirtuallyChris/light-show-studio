@@ -1003,6 +1003,8 @@ class Studio:
         print(why)
 
         def shut():
+            p = self.party.player                         # music playing to it now: paused below, and that re-arms it
+            playing = bool(p.ready and p.track is not None and not p.paused)
             for fn in (self.bulbstudio.quit, self.homeassistant.release, self.party.hush):
                 try:
                     fn()
@@ -1012,9 +1014,10 @@ class Studio:
                 if self.party.engine is not None:
                     self.party.engine.stop()
                 self.party._stop()
-                # the next music played to it starts a party again, once this music has stopped (were it still
-                # playing, the window would open again at once)
-                self.party._hushed, self.party.auto_armed = False, False
+                # the next music played to it starts a party again. Music still playing must stop first (or the
+                # window would open again at once); with none playing, it is ready now (a stop that never
+                # comes would leave it waiting for good: the cast that opened nothing, 2026-12-13)
+                self.party._hushed, self.party.auto_armed = False, not playing
             except Exception:  # noqa: BLE001
                 pass
             try:

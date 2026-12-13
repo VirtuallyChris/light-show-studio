@@ -122,6 +122,26 @@ class TestTheWindowClosing(unittest.TestCase):
             opened.assert_called_once_with("http://127.0.0.1:8799/")
 
 
+class TestBackInTheBackground(unittest.TestCase):
+    """After the window closes, the next music played to it must start a party: the first cast after closing opened nothing."""
+
+    def rest(self, playing):
+        s = server.Studio.__new__(server.Studio)
+        party = SimpleNamespace(player=SimpleNamespace(ready=True, track="t" if playing else None, paused=False),
+                                hush=lambda: None, engine=None, _stop=lambda: None, _hushed=True, auto_armed=True)
+        s.party, s.bulbstudio, s.homeassistant = party, SimpleNamespace(quit=lambda: None), SimpleNamespace(release=lambda: None)
+        s.cast = SimpleNamespace(cast=None)
+        with mock.patch("lightshow.studio.model_worker.kill_all"), mock.patch("builtins.print"):
+            asyncio.run(s._rest("closed"))
+        return party
+
+    def test_with_nothing_playing_it_is_ready_at_once(self):
+        self.assertTrue(self.rest(playing=False).auto_armed)
+
+    def test_with_music_playing_it_waits_for_that_music_to_stop(self):
+        self.assertFalse(self.rest(playing=True).auto_armed)
+
+
 class TestMusicPlayedToItInTheBackground(unittest.TestCase):
     def test_a_party_started_by_spotify_opens_the_window(self):
         from lightshow.studio.party_service import PartyService
