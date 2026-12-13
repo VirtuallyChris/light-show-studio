@@ -10,6 +10,7 @@ import os
 import shutil
 import struct
 import tempfile
+import types
 import unittest
 import urllib.parse
 import warnings
@@ -813,7 +814,9 @@ class TestMusicOnTheStudio(unittest.TestCase):
         from types import SimpleNamespace
         from lightshow.studio.party_service import PartyService
         svc = PartyService.__new__(PartyService)
-        svc.source, svc.player = source, SimpleNamespace(device_id="studio-dev")
+        svc.source, svc.player, svc.auto_started = source, SimpleNamespace(device_id="studio-dev"), False
+        self.closed = []
+        svc.studio = SimpleNamespace(close_window=self.closed.append)
         self.moved = []
         svc.spotify = SimpleNamespace(transfer_playback=lambda dev, play=True: self.moved.append(dev) or True)
         eng = SimpleNamespace(now=NowPlaying(Track("t", "S", ["B"], 100.0), 10.0, playing, 0.0, device), log=[])
@@ -826,6 +829,26 @@ class TestMusicOnTheStudio(unittest.TestCase):
         self.assertEqual(self.moved, ["studio-dev"])
         svc.keep_on_studio_once(eng, last, 105.0)                                  # not again within 15 s
         self.assertEqual(self.moved, ["studio-dev"])
+
+    def test_a_party_started_from_spotify_ends_when_the_music_moves_away(self):
+        svc, eng = self.service("iPhone")
+        svc.auto_started = True
+        svc.keep_on_studio_once(eng, -1e9, 100.0)
+        self.assertEqual(self.closed, [])                                          # once could be Spotify catching up
+        svc.keep_on_studio_once(eng, -1e9, 102.0)
+        self.assertEqual((self.moved, len(self.closed)), ([], 1))                  # not brought back: over, window closed
+        svc.keep_on_studio_once(eng, -1e9, 104.0)
+        self.assertEqual(len(self.closed), 1)
+
+    def test_a_moment_away_and_back_is_not_the_end(self):
+        svc, eng = self.service("iPhone")
+        svc.auto_started = True
+        svc.keep_on_studio_once(eng, -1e9, 100.0)
+        eng.now = types.SimpleNamespace(playing=True, device="Light Show Studio")
+        svc.keep_on_studio_once(eng, -1e9, 102.0)
+        eng.now = types.SimpleNamespace(playing=True, device="iPhone")
+        svc.keep_on_studio_once(eng, -1e9, 104.0)
+        self.assertEqual(self.closed, [])
 
     def test_left_alone_on_the_studio_paused_or_a_party_from_the_phone(self):
         for device, playing, source in [("Light Show Studio", True, "studio"), ("iPhone", False, "studio"), ("iPhone", True, "app")]:

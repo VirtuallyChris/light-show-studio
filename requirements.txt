@@ -11,3 +11,4 @@ xgboost>=3.0
 pycryptodomex>=3.20
 segno>=1.6
 certifi>=2024.2.2
+pystray>=0.19; sys_platform == "win32"

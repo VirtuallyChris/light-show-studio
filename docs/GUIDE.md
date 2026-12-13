@@ -878,8 +878,13 @@ Each track is one of three kinds:
      With **Always ready** on as well, the studio starts with your computer and
      waits in the background with no window, so Light Show Studio is always in
      Spotify's list of devices. Playing to it starts the party and opens the
-     window. Closing the window ends the party, and the studio goes back to
-     waiting rather than quitting. While it waits it keeps only the hidden
+     window on the song's live show, playing on the speakers picked under
+     **Plays on**. Moving the music to another device in Spotify ends that
+     party and closes the window, and so does closing the window yourself;
+     either way the studio goes back to waiting rather than quitting. On
+     Windows its icon sits in the notification area: click it to open the
+     window, or right-click it and choose **Quit** to stop it until you next
+     sign in. While it waits it keeps only the hidden
      player running: the lights, speakers and AI models are left alone until
      the next party. It needs the computer on and awake, and only your own
      Spotify account sees the device. Switch it off to have the window quit

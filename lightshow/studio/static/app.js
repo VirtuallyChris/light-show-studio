@@ -1130,7 +1130,8 @@
     ws.onclose = () => { S.wsOpen = false; S.outputActive = false; setTimeout(connectWs, 2000); };
     ws.onmessage = e => { const m = JSON.parse(e.data); if (m.type === 'started') S.outputActive = true; if (m.type === 'stopped') S.outputActive = false;
       if (m.type === 'roomview_watchers') S.roomViewRemote = m.n > 0;     // (a phone has the room view open: sendRoomView)
-      if (m.type === 'cover') setCover(m.name, m.state); };              // (a party mode: told at once)
+      if (m.type === 'cover') setCover(m.name, m.state);
+      if (m.type === 'close') window.close(); };                          // (Spotify moved off Light Show Studio: the party is over)              // (a party mode: told at once)
     ws.addEventListener('close', () => { S.roomViewRemote = false; });
     S.ws = ws;
   }

@@ -685,10 +685,25 @@ class Studio:
         if self.quit_when_closed or self.standby:
             self.app.on_startup.append(self._start_quit_watchdog)
         self.app.on_startup.append(self._standby_at_start)
+        self.app.on_startup.append(self._tray_at_start)
         self.app.on_startup.append(self._rooms_at_start)
         self.app.on_startup.append(self._doorbell_at_start)
         self.app.on_shutdown.append(self._close_player)
         self.app.on_startup.append(self._homeassistant_at_start)
+
+    async def _tray_at_start(self, app):
+        """The icon in the notification area (tray.py): a click opens the window, right-click Quit ends it all."""
+        if self.read_only:
+            return
+        from . import tray
+        loop = asyncio.get_running_loop()
+        self._tray = await loop.run_in_executor(None, tray.start, self.show_window,
+                                                lambda: asyncio.run_coroutine_threadsafe(self._quit_from_tray(), loop))
+
+    async def _quit_from_tray(self) -> None:
+        await self.tell_studio({"type": "close"})          # the window goes too (app.js)
+        await asyncio.sleep(0.5)
+        await self._quit("Quit from the notification area.")
 
     async def _homeassistant_at_start(self, app):
         self.homeassistant.start()
@@ -943,6 +958,9 @@ class Studio:
             while True:
                 await asyncio.sleep(2)
                 k += 1
+                why, self._close_asked = getattr(self, "_close_asked", None), None
+                if why:
+                    await self._close_now(why)
                 if self.ws_clients > 0:
                     seen, self.last_client = True, time.monotonic()
                 elif seen and time.monotonic() - self.last_client > 8:
@@ -983,18 +1001,40 @@ class Studio:
         if self.ws_clients > 0 or self.read_only:
             return
         url = f"http://127.0.0.1:{self.port}/#editor"           # on the show playing, live (party_show.js follows the room)
-        if open_app_window(url) is not None:
+        self._window_proc = open_app_window(url)
+        if self._window_proc is not None:
             give_window_identity()
         else:
             webbrowser.open(url)
 
-    async def _window_gone(self) -> None:
+    def close_window(self, why: str) -> None:
+        """From any thread: the party ends and the studio's window closes (Spotify moved off Light Show Studio).
+        The watchdog does it."""
+        self._close_asked = why
+
+    async def _close_now(self, why: str) -> None:
+        """The pages close themselves (app.js); one that has not after 6 s, a window the studio opened, is closed for
+        them. Closing does the rest (_window_gone). With no window open, the party just ends."""
+        print(why)
+        if self.ws_clients == 0:
+            await self._window_gone(why)
+            return
+        await self.tell_studio({"type": "close"})
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if self.ws_clients == 0:
+                return
+        proc = getattr(self, "_window_proc", None)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    async def _window_gone(self, why: str = "") -> None:
         """The last window closed: quit, or with Always ready on, stop what the window ran and wait in the background."""
         if self._resting:                                  # (the page said it was closing, and the watchdog saw it too)
             return
         self._resting = True                               # until a window opens again
         if self.always_ready():
-            await self._rest("Studio window closed. Back in the background, ready for Spotify.")
+            await self._rest(why or "Studio window closed. Back in the background, ready for Spotify.")
         else:
             await self._quit("Studio window closed. Stopping.")
 
@@ -1082,6 +1122,8 @@ class Studio:
             await asyncio.wait_for(loop.run_in_executor(None, shut), timeout=6)
         except Exception:  # noqa: BLE001
             pass
+        from . import tray
+        tray.stop(getattr(self, "_tray", None))           # (or it lingers in the notification area until hovered)
         os._exit(0)
 
     async def closing(self, request):

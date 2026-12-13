@@ -472,12 +472,24 @@ class PartyService:
     def keep_on_studio_once(self, eng, last: float, now: float) -> float:
         """One look: a party playing from the studio whose music Spotify plays somewhere else (resumed on the phone
         itself after a pause) is handed back to the studio's player, at most every 15 s. The party would take it
-        for playing while the studio recorded silence. Returns when it last handed back."""
-        if self.source != "studio" or not self.player.device_id or now - last < 15.0:
+        for playing while the studio recorded silence. Returns when it last handed back.
+
+        A party started from Spotify (auto_started) is not brought back: moving the music to another device in
+        Spotify ends it, and its window closes (seen twice, 2 s apart). It kept coming back, 2026-12-13."""
+        if self.source != "studio" or not self.player.device_id:
             return last
         np_ = getattr(eng, "now", None)
         dev = getattr(np_, "device", "") if np_ is not None else ""
         if not (np_ is not None and np_.playing and dev and dev != self.STUDIO_DEVICE):
+            self._moved_seen = 0
+            return last
+        if self.auto_started:
+            self._moved_seen = getattr(self, "_moved_seen", 0) + 1
+            if self._moved_seen == 2:
+                eng.say(f"Spotify moved to {dev}: the party is over")
+                self.studio.close_window(f"Spotify moved to {dev}: party over, window closed.")
+            return last
+        if now - last < 15.0:
             return last
         try:
             if self.spotify.transfer_playback(self.player.device_id, play=True):

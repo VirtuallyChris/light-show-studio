@@ -53,6 +53,8 @@ datas += [(path, "models_src") for path in glob.glob(os.path.join(ROOT, "require
 # The package again, for the models' own Python, in a folder without the app's libraries (model_worker.ROOT)
 datas += [(src, os.path.join("models_src", dest)) for src, dest in tree("lightshow") if "static" not in dest.split(os.sep)]
 hidden = modules("lightshow") + modules("bulbstudio") + collect_submodules("pychromecast")
+if sys.platform == "win32":
+    hidden += ["pystray._win32"]                           # (pystray picks its backend by name at run time)
 # The AI models run in the model environment, not in the app: never pull them in
 excludes = ["torch", "torchaudio", "torchvision", "transformers", "ctranslate2", "faster_whisper", "demucs",
             "tkinter", "matplotlib", "IPython", "pytest"]

@@ -11,6 +11,7 @@ Each starts `studio --standby` (from source through the launcher next to the cod
 
 from __future__ import annotations
 
+import ntpath
 import os
 import plistlib
 import sys
@@ -31,7 +32,7 @@ def command(plat: str = sys.platform, frozen: bool = FROZEN, exe: str | None = N
         return [env.get("APPIMAGE") or exe or sys.executable, "--standby"]
     if plat == "win32":                                   # no console window: the launcher starts pythonw
         return [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wscript.exe"),
-                os.path.join(root, "Light Show Studio.vbs"), "--standby"]
+                ntpath.join(root, "Light Show Studio.vbs"), "--standby"]
     py = os.path.join(root, ".venv", "bin", "python")
     return [py if os.path.exists(py) else (exe or sys.executable), "-m", "lightshow", "studio", "--standby"]
 
