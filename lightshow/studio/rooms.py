@@ -58,6 +58,7 @@ class Rooms:
         self._off_seen: dict[str, int] = {}              # keep_levels: looks in a row each speaker was off its kept level
         self._set_at: dict[str, float] = {}              # when each was last sent its level again
         self._sent_at: dict[str, float] = {}             # when the studio last set each one
+        self.quiet: set[str] = set()                     # muted for the rest of this party (quiet_after_check)
 
     # -- the rooms --------------------------------------------------------------------------------
     def list(self) -> list[dict]:
@@ -127,7 +128,7 @@ class Rooms:
         studio is casting only (see casting)."""
         if not self.touch or not self.casting():
             return []
-        want = {s for r in self.list() if not r["on"] for s in r["speakers"]}
+        want = {s for r in self.list() if not r["on"] for s in r["speakers"]} | self.quiet
         have = set(self.muted())
         threads = []
         for name in sorted(want | have):
@@ -274,8 +275,20 @@ class Rooms:
             kept[name], off[name] = live, 0
         return did
 
+    def quiet_after_check(self, names, wait: bool = False) -> set[str]:
+        """Mute these for the rest of the party (config.json party_quiet_after_sync): speakers by name, or a room's by
+        its name. They play while the microphone lines the party up, then go quiet. Returns those newly muted."""
+        rooms = {r["name"].lower(): r["speakers"] for r in self.list()}
+        speakers = {s for n in names for s in rooms.get(str(n).lower(), [str(n)])}
+        new = speakers - self.quiet
+        if new:
+            self.quiet |= new
+            self.sync_speakers(wait=wait)
+        return new
+
     def unmute_all(self) -> None:
         """The studio is quitting: every speaker a room muted plays again at its own level, at once."""
+        self.quiet = set()                               # (the next party's microphone check hears them again)
         if not self.touch or self.cast is None:
             return
         for name, level in self.muted().items():

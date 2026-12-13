@@ -277,6 +277,10 @@ class PartyService:
         self.engine.say(f"party started: {self.mode}, aiming {cfg.target_delay:.0f}s behind")
         self.source = "demo" if demo else body.get("source", "app")
         self.auto_started = bool(body.get("auto"))
+        rooms = getattr(self.studio, "rooms", None)
+        if rooms is not None and rooms.quiet:                # muted after the last party's microphone check: back for this one's
+            rooms.quiet = set()
+            rooms.sync_speakers()
         if body.get("playlist_learning"):
             self.mode = "Learning a playlist: learning songs, nothing plays in the room"
         if not demo and not body.get("playlist_learning"):             # a learning a playlist never becomes the party you start next
@@ -711,7 +715,24 @@ class PartyService:
                 e.say(f"automatic sync check is off: the microphone could not be used ({type(ex).__name__})")
             finally:
                 self._syncing = False
+                if not self._sync_retry_at:                  # done (not listening again for a muted microphone)
+                    self._quiet_after_sync(e)
         threading.Thread(target=run, daemon=True).start()
+
+    def _quiet_after_sync(self, e) -> None:
+        """The speakers named in config.json party_quiet_after_sync (or a room's, by its name) mute once the microphone
+        check is done: they play while it listens (the microphone hears them), then the party is in the other rooms.
+        They play again when the party lets the speakers go."""
+        names, rooms = self.load_config().get("party_quiet_after_sync") or [], getattr(self.studio, "rooms", None)
+        if not names or rooms is None:
+            return
+        try:
+            new = rooms.quiet_after_check(names)
+        except Exception as ex:  # noqa: BLE001 - the party plays on
+            e.say(f"could not mute {', '.join(map(str, names))}: {type(ex).__name__}")
+            return
+        if new:
+            e.say(f"sync check done: {', '.join(sorted(new))} muted for this party")
 
     async def demo_action(self, request):
         if self.demo is None:

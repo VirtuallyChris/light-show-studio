@@ -110,6 +110,18 @@ class TestSpeakers(unittest.TestCase):
         self.assertFalse(self.home.muted)
         self.assertEqual(self.home.chimes, 2)                          # muted, then the new level (which unmutes)
 
+    def test_after_the_microphone_check_named_speakers_and_rooms_go_quiet(self):
+        bedroom = FakeSpeaker(0.3)
+        self.r.cast.speakers["Bedroom Home"] = bedroom
+        new = self.r.quiet_after_check(["living room", "Bedroom Home"], wait=True)      # a room by its name, a speaker by its own
+        self.assertEqual(new, {"Living Home", "Bedroom Home"})
+        self.assertTrue(self.home.muted and bedroom.muted)
+        self.assertEqual(self.r.list()[0]["on"], True)                        # the room stays on: its lights still play
+        self.assertEqual(self.r.quiet_after_check(["Bedroom Home"]), set())   # once
+        self.r.unmute_all()                                                   # the party lets go: they play again
+        self.assertFalse(self.home.muted or bedroom.muted)
+        self.assertEqual(self.r.quiet, set())
+
     def test_quitting_unmutes(self):
         self.r.set_on(self.rid, False)
         self.r.sync_speakers(wait=True)
