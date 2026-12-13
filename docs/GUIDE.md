@@ -874,6 +874,16 @@ Each track is one of three kinds:
      starts a party with the settings used last time, so casting to it from your
      phone is all it takes. After **End the party** it waits for the music to be
      paused or started again before it starts one by itself.
+
+     With **Always ready** on as well, the studio starts with your computer and
+     waits in the background with no window, so Light Show Studio is always in
+     Spotify's list of devices. Playing to it starts the party and opens the
+     window. Closing the window ends the party, and the studio goes back to
+     waiting rather than quitting. While it waits it keeps only the hidden
+     player running: the lights, speakers and AI models are left alone until
+     the next party. It needs the computer on and awake, and only your own
+     Spotify account sees the device. Switch it off to have the window quit
+     the studio again, and to remove it from your computer's startup.
    - **The Spotify app** on this computer. In Windows' Volume mixer, set the Spotify
      app's output to the hidden output (CABLE Input).
    To use another hidden output, set `party_hidden_output` in `config.json` to part

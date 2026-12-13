@@ -672,6 +672,7 @@
       row('Spotify crossfade', 'If Spotify’s own crossfade is on, set the same here, so a song ending isn’t taken for a skip.', `<input id="stXfade" class="num" type="number" min="0" max="12" step="1" value="${Math.round(last.crossfade || 0)}"> s`) +
       row('Even out song volume', 'Brings quiet and loud songs closer together.', toggle('id="stEven"', st.even_levels !== false)) +
       row('Start by itself', 'Starts when music begins playing on Light Show Studio in Spotify.', toggle('id="stAuto"', relay.auto)) +
+      (relay.auto ? row('Always ready', 'Waits in the background from when this computer starts, so Light Show Studio is always in Spotify’s devices. Playing to it opens the app; closing the app puts it back in the background.', toggle('id="stStandby"', relay.standby)) : '') +
       (f.available ? row('Learn songs ahead', 'Studies queued songs before they play, from a copy found on YouTube.', toggle('id="stFetch"', f.on)) : '') +
       (f.on ? '' : row('Open with', 'A saved show plays first, while Spotify fills up behind it.', `<select id="stOpener"><option value="">Nothing</option>${(shows.shows || []).filter(s => s.length >= 60 || s.name === relay.opener_choice).map(s => `<option value="${esc(s.name)}" ${s.name === relay.opener_choice ? 'selected' : ''}>${esc(St.niceName(s.name))}</option>`).join('')}</select>`)) +
       row('Spotify plays in', 'This app, hidden, or the Spotify app on this computer.', `<select id="stSource"><option value="studio" ${last.source === 'app' ? '' : 'selected'}>This app</option><option value="app" ${last.source === 'app' ? 'selected' : ''}>The Spotify app</option></select>`) +
@@ -690,7 +691,8 @@
     change('stSkip', e => prefs({ skip_jumps: e.value === 'jump' }));
     change('stXfade', e => prefs({ crossfade: +e.value }));
     change('stEven', e => party('even', { on: e.checked }));
-    change('stAuto', e => prefs({ auto: e.checked }));
+    change('stAuto', e => prefs({ auto: e.checked }).then(() => drawTuning(el)));
+    change('stStandby', e => prefs({ standby: e.checked }));
     change('stFetch', e => prefs({ fetch: e.checked }).then(() => drawTuning(el)));
     change('stOpener', e => prefs({ opener: e.value }));
     change('stSource', e => prefs({ source: e.value }));

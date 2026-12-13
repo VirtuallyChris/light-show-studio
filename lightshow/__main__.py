@@ -26,8 +26,8 @@ def dispatch(argv: list[str]) -> int | None:
         runpy.run_module(argv[1], run_name="__main__", alter_sys=True)
         return 0
     from .cli import main
-    if not argv and getattr(sys, "frozen", False):
-        argv = ["studio"]
+    if getattr(sys, "frozen", False) and (not argv or argv[0] == "--standby"):
+        argv = ["studio", *argv]                    # (--standby: the login entry, standby.py)
     return main(argv)
 
 

@@ -548,7 +548,7 @@ class PartyService:
                 "spotify": {"signed_in": self.spotify.signed_in, "client_id": self.spotify.client_id, "error": self.spotify.last_error,
                             "can_stream": self.spotify.can_stream},
                 "speaker_connected": self.studio.cast.cast is not None, "speaker": self.studio.cast.name,
-                "last": self._last(), "cast_device": self.load_config().get("party_cast_device", ""), "auto": self._auto_on(), "auto_error": self.auto_error, "auto_started": self.auto_started,
+                "last": self._last(), "cast_device": self.load_config().get("party_cast_device", ""), "auto": self._auto_on(), "standby": bool(self.load_config().get("party_standby")), "auto_error": self.auto_error, "auto_started": self.auto_started,
                 "color_settings": self._color_settings(), "track_colors": self.library.colors(), "track_styles": self.library.styles(),
                 "track_genres": self.library.genres(), "genre_choices": self._genre_choices(),
                 "party_energy": self.party_energy, "color_moments": self.color_moments_status(),
@@ -880,6 +880,10 @@ class PartyService:
             self.auto_error = ""
         except Exception as e:  # noqa: BLE001 - shown in Settings
             self.auto_error = f"{type(e).__name__}: {e}"
+            return
+        show = getattr(self.studio, "show_window", None)  # waiting in the background: the window opens and plays the lights
+        if show:
+            show()
 
     def _opener_room(self) -> dict | None:
         """The opening song as the phone remote shows it in the room (one of your saved shows, from disk)."""
@@ -1595,6 +1599,10 @@ class PartyService:
         if "auto" in body:
             cfg["party_auto"] = bool(body["auto"])
             self.auto_armed = True
+        if "standby" in body and not self.studio.read_only:  # always ready: started with the computer (standby.py)
+            from . import standby
+            cfg["party_standby"] = bool(body["standby"])
+            standby.sync(cfg)
         if body.get("source") in ("studio", "app"):
             cfg["party_last"] = {**cfg.get("party_last", {}), "source": body["source"]}
         for key in ("speakers", "crossfade", "skip_jumps"):

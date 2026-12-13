@@ -162,16 +162,19 @@ def clean_env() -> dict:
     return env
 
 
-def windows_script(installer: str, exe: str, log: str) -> str:
+RELAUNCH = ("studio", "--no-update")               # how the new version opens (at login: hidden, standby.py)
+
+
+def windows_script(installer: str, exe: str, log: str, args=RELAUNCH) -> str:
     """Waits a moment for this app to end, runs the installer (its own small progress window, no questions, closing
     whatever still holds the app's files, such as Bulb Studio), and opens the app whether or not that worked."""
     q = lambda p: '"' + p.replace("%", "%%") + '"'  # noqa: E731
     return "\r\n".join(["@echo off", "chcp 65001 >nul", "ping -n 3 127.0.0.1 >nul",
                         f"{q(installer)} /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LOG={q(log)}",
-                        f'start "" {q(exe)} studio --no-update', ""])
+                        f'start "" {q(exe)} {" ".join(args)}', ""])
 
 
-def mac_script(dmg: str, app: str) -> str:
+def mac_script(dmg: str, app: str, args=RELAUNCH) -> str:
     """Swaps in the .app from the disk image, putting the old one back if that fails, and opens the app either way."""
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"  # noqa: E731
     name = os.path.basename(app)
@@ -184,28 +187,28 @@ def mac_script(dmg: str, app: str) -> str:
                       '  hdiutil detach "$MNT" -quiet',
                       "fi",
                       'rm -rf "$APP.new"',
-                      'open -n "$APP" --args studio --no-update', ""])
+                      f'open -n "$APP" --args {" ".join(args)}', ""])
 
 
-def install(path: str, target: str, plat: str = sys.platform) -> None:
+def install(path: str, target: str, plat: str = sys.platform, relaunch=RELAUNCH) -> None:
     """Hands over to the new version. The caller ends this process straight after."""
     folder = os.path.dirname(path)
     if plat == "win32":
         script = os.path.join(folder, "install.cmd")
         with open(script, "w", encoding="utf-8", newline="") as fh:
-            fh.write(windows_script(path, target, os.path.join(folder, "install.log")))
+            fh.write(windows_script(path, target, os.path.join(folder, "install.log"), relaunch))
         popen_outside(["cmd", "/c", script], env=clean_env(), cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
     elif plat == "darwin":
         script = os.path.join(folder, "install.sh")
         with open(script, "w", encoding="utf-8") as fh:
-            fh.write(mac_script(path, target))
+            fh.write(mac_script(path, target, relaunch))
         subprocess.Popen(["/bin/sh", script], env=clean_env(), cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     else:
         os.chmod(path, 0o755)                     # (an AppImage can be replaced while it runs)
         os.replace(path, target)
-        subprocess.Popen([target, "studio", "--no-update"], env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.Popen([target, *relaunch], env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -314,7 +317,7 @@ def port_busy(port: int, timeout: float = 0.5) -> bool:
 
 
 def at_launch(port: int, current: str | None = None, target: str | None = None, fetch=latest, splash=Splash, get=download,
-              hand_over=install, leave=os._exit) -> None:
+              hand_over=install, leave=os._exit, relaunch=None) -> None:
     """Before the studio opens: a new release is installed and the new version opened, and this process ends.
     Returns, for the studio to open as usual, in every other case."""
     current = version() if current is None else current
@@ -336,7 +339,7 @@ def at_launch(port: int, current: str | None = None, target: str | None = None, 
         path = get(asset, os.path.join(updates_dir(), asset_name()), lambda f: window.state.update(progress=f), window.skip.is_set)
         window.state["phase"] = "install"
         note(f"installing {rel['version']} over {current}")
-        hand_over(path, target)
+        hand_over(path, target) if relaunch is None else hand_over(path, target, relaunch=relaunch)
     except Skipped:
         note(f"{rel['version']} skipped")
         window.close()

@@ -12,4 +12,8 @@ If Not fso.FileExists(py) Then
   WScript.Quit 1
 End If
 sh.CurrentDirectory = here
-sh.Run """" & py & """ -m lightshow studio", 0, False
+args = ""
+For Each a In WScript.Arguments    ' (--standby: started with the computer, hidden)
+  args = args & " " & a
+Next
+sh.Run """" & py & """ -m lightshow studio" & args, 0, False

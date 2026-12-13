@@ -552,13 +552,16 @@ class LightOutput:
 
 
 class Studio:
-    def __init__(self, port: int = 8765, quit_when_closed: bool = False, lights: bool = True, player: bool = True):
+    def __init__(self, port: int = 8765, quit_when_closed: bool = False, lights: bool = True, player: bool = True,
+                 standby: bool = False):
         self.read_only = not lights                      # a test copy (--no-lights) never writes a show
         if self.read_only:
             keep_config_in_memory()                      # ... or your settings
         self._tasks: set = set()
         self.port = port
         self.quit_when_closed = quit_when_closed
+        self.standby = standby                           # started with the computer, hidden (standby.py)
+        self._resting = False                            # the window's closing was handled (quit or back to the background)
         self.ws_clients = 0
         # the room view on the phone remote (a phone): the studio page's room view frames, passed on while one watches
         self.studio_sockets: set = set()                 # the studio pages (their /ws): told how many watch
@@ -679,8 +682,9 @@ class Studio:
             *self.updates.routes(),
             web.static("/static", STATIC),
         ])
-        if self.quit_when_closed:
+        if self.quit_when_closed or self.standby:
             self.app.on_startup.append(self._start_quit_watchdog)
+        self.app.on_startup.append(self._standby_at_start)
         self.app.on_startup.append(self._rooms_at_start)
         self.app.on_startup.append(self._doorbell_at_start)
         self.app.on_shutdown.append(self._close_player)
@@ -935,15 +939,98 @@ class Studio:
     # Chromium launcher hands the URL to an already-running instance and exits at once.
     async def _start_quit_watchdog(self, app):
         async def watch():
-            seen = False
+            seen, k = False, 0
             while True:
                 await asyncio.sleep(2)
+                k += 1
                 if self.ws_clients > 0:
                     seen, self.last_client = True, time.monotonic()
                 elif seen and time.monotonic() - self.last_client > 8:
-                    await self._quit("Studio window closed. Stopping.")
+                    seen = False
+                    await self._window_gone()
+                if k % 30 == 0 and self.ws_clients == 0 and self.always_ready():
+                    await asyncio.get_running_loop().run_in_executor(None, self._ready_for_spotify)   # (once a minute)
         # keep a reference: a bare create_task can be garbage collected mid-flight
         self._watch_task = asyncio.create_task(watch())
+
+    # -- always ready (standby.py): in the background, Light Show Studio stays in Spotify's devices ----------
+    def always_ready(self) -> bool:
+        return not self.read_only and bool(load_config().get("party_standby"))
+
+    async def _standby_at_start(self, app):
+        if self.read_only:
+            return
+        from . import standby
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, standby.sync, load_config())
+        if self.standby:
+            if not self.always_ready():                  # a login entry left from before the setting was switched off
+                await self._quit("Started with the computer, but Always ready is off. Stopping.")
+                return
+            print("Started with the computer: ready for Spotify, no window until music plays.")
+            loop.run_in_executor(None, self._ready_for_spotify)
+
+    def _ready_for_spotify(self) -> None:
+        """The hidden Spotify player running, so Light Show Studio is in Spotify's devices (once signed in)."""
+        try:
+            if self.party._want_player():
+                self.party.hidden.start()                # cheap when it is already running
+        except Exception as e:  # noqa: BLE001 - tried again in a minute
+            print(f"[standby] the hidden player did not start: {type(e).__name__}: {e}")
+
+    def show_window(self) -> None:
+        """The studio's window, when none is open (a party started from Spotify while it waited in the background)."""
+        if self.ws_clients > 0 or self.read_only:
+            return
+        url = f"http://127.0.0.1:{self.port}/"
+        if open_app_window(url) is not None:
+            give_window_identity()
+        else:
+            webbrowser.open(url)
+
+    async def _window_gone(self) -> None:
+        """The last window closed: quit, or with Always ready on, stop what the window ran and wait in the background."""
+        if self._resting:                                  # (the page said it was closing, and the watchdog saw it too)
+            return
+        self._resting = True                               # until a window opens again
+        if self.always_ready():
+            await self._rest("Studio window closed. Back in the background, ready for Spotify.")
+        else:
+            await self._quit("Studio window closed. Stopping.")
+
+    async def _rest(self, why: str) -> None:
+        """Everything _quit does but the hidden Spotify player, which stays (the device in Spotify's list), and the exit."""
+        print(why)
+
+        def shut():
+            for fn in (self.bulbstudio.quit, self.homeassistant.release, self.party.hush):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                if self.party.engine is not None:
+                    self.party.engine.stop()
+                self.party._stop()
+                # the next music played to it starts a party again, once this music has stopped (were it still
+                # playing, the window would open again at once)
+                self.party._hushed, self.party.auto_armed = False, False
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if self.cast.cast is not None:
+                    self.cast.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            try:                                          # the models leave the graphics card until the next party
+                from .model_worker import kill_all
+                kill_all()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, shut), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _quit(self, why: str) -> None:
         """Close down like an app: the speakers stop at once (a Cast speaker would otherwise play out
@@ -997,7 +1084,7 @@ class Studio:
     async def closing(self, request):
         """The page is going away (its window closed, or it is reloading). If no page is back within
         a couple of seconds it was a close: quit now rather than after the watchdog's 8 s."""
-        if request.remote not in ("127.0.0.1", "::1") or not self.quit_when_closed:
+        if request.remote not in ("127.0.0.1", "::1") or not (self.quit_when_closed or self.standby):
             return web.json_response({"ok": True})
 
         loop = asyncio.get_running_loop()
@@ -1007,7 +1094,7 @@ class Studio:
         async def later():
             await asyncio.sleep(2.5)
             if self.ws_clients == 0:
-                await self._quit("Studio window closed. Stopping.")
+                await self._window_gone()
             else:                                         # a reload: the page is back, the room carries on
                 try:
                     await hushed
@@ -1448,6 +1535,7 @@ class Studio:
         ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
         await ws.prepare(request)
         self.ws_clients += 1
+        self._resting = False
         self.studio_sockets.add(ws)
         loop = asyncio.get_running_loop()
         try:
@@ -1649,7 +1737,7 @@ def _rotate_logs(limit: int = 2_000_000) -> None:
 
 
 def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
-        app_window: bool = True, stay: bool = False, lights: bool = True, player: bool = True) -> None:
+        app_window: bool = True, stay: bool = False, lights: bool = True, player: bool = True, standby: bool = False) -> None:
     _rotate_logs()
     if sys.stdout is None:
         # Started without a console (pythonw, the hidden launcher, the packaged app): keep a log
@@ -1660,6 +1748,9 @@ def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
     os.makedirs(SHOWS_DIR, exist_ok=True)
     url = f"http://127.0.0.1:{port}/"
     from .updates import port_busy
+    if standby and port_busy(port, timeout=1.5):
+        print("Started with the computer, but the studio is already running.")
+        return
     if open_browser and port_busy(port, timeout=1.5):
         # A second double-click should give you the window, not a silent failure.
         print("Studio already running; opening another window on it.")
@@ -1668,7 +1759,7 @@ def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
         else:
             webbrowser.open(url)
         return
-    studio = Studio(port=port, quit_when_closed=app_window and not stay, lights=lights, player=player)
+    studio = Studio(port=port, quit_when_closed=app_window and not stay, lights=lights, player=player, standby=standby)
     if not lights:
         print("Lights are disabled in this copy of the studio.")
     print(f"Light Show Studio running at {url}   (projects in {SHOWS_DIR}; also reachable on the LAN for Cast audio)")

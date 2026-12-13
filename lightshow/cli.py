@@ -56,11 +56,13 @@ def cmd_studio(args):
             time.sleep(0.2)
     if args.no_update:                                     # just installed: its installer is no longer needed
         updates.clean()
+    elif args.standby:                                     # started with the computer: updated then, and opened hidden again
+        updates.at_launch(args.port, relaunch=("studio", "--standby", "--no-update"))
     elif not args.no_browser and not args.no_lights:       # (a test copy, or one with no window, never updates)
         updates.at_launch(args.port)
     from .studio.server import run
-    run(host=args.host, port=args.port, open_browser=not args.no_browser,
-        app_window=not args.tab, stay=args.stay, lights=not args.no_lights, player=not args.no_player)
+    run(host=args.host, port=args.port, open_browser=not args.no_browser and not args.standby,
+        app_window=not args.tab, stay=args.stay, lights=not args.no_lights, player=not args.no_player, standby=args.standby)
     return 0
 
 
@@ -94,6 +96,7 @@ def main(argv=None):
     st.add_argument("--no-lights", action="store_true", help="never drive the lights (a test copy beside the real studio)")
     st.add_argument("--no-player", action="store_true", help="do not start the hidden Spotify player")
     st.add_argument("--no-update", action="store_true", help="open this version without looking for a newer one")
+    st.add_argument("--standby", action="store_true", help="start hidden, ready for Spotify: playing to it opens the window (the login entry)")
     st.add_argument("--restarted", action="store_true", help=argparse.SUPPRESS)
     st.set_defaults(fn=cmd_studio)
 

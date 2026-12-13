@@ -36,5 +36,9 @@ Source: "..\dist\LightShowStudio\*"; DestDir: "{app}"; Flags: ignoreversion recu
 Name: "{autoprograms}\Light Show Studio"; Filename: "{app}\LightShowStudio.exe"; AppUserModelID: "LightShowStudio.Studio"
 Name: "{autodesktop}\Light Show Studio"; Filename: "{app}\LightShowStudio.exe"; Tasks: desktopicon; AppUserModelID: "LightShowStudio.Studio"
 
+[Registry]
+; Always ready's login entry (lightshow/studio/standby.py), made by the app itself: removed with the app
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Light Show Studio"; Flags: uninsdeletevalue dontcreatekey
+
 [Run]
 Filename: "{app}\LightShowStudio.exe"; Description: "{cm:LaunchProgram,Light Show Studio}"; Flags: nowait postinstall skipifsilent
