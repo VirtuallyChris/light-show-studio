@@ -982,7 +982,7 @@ class Studio:
         """The studio's window, when none is open (a party started from Spotify while it waited in the background)."""
         if self.ws_clients > 0 or self.read_only:
             return
-        url = f"http://127.0.0.1:{self.port}/"
+        url = f"http://127.0.0.1:{self.port}/#editor"           # on the show playing, live (party_show.js follows the room)
         if open_app_window(url) is not None:
             give_window_identity()
         else:

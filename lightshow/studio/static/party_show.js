@@ -109,7 +109,16 @@
       await showMomentTick(st.show_moment);
       if (C.run) { /* a moment has the room: the party waits */ }
       else if (st.running && st.streaming) await follow(st); else if (J.live && !(st.running)) leave();
+      if (st.running) partySpeaker(st);
     } catch (e) { /* server away */ } finally { J.fetching = false; }
+  }
+
+  /** The editor's Plays on, during a party: where the party plays (it said This computer while the party was on Everywhere). */
+  function partySpeaker(st) {
+    const sel = $('#castDevice'); if (!sel || document.activeElement === sel) return;
+    const name = st.output_kind === 'cast' ? (st.speaker || st.cast_device || '') : '';
+    if (name && ![...sel.options].some(o => o.value === name)) sel.add(new Option(name, name));
+    if (sel.value !== name) sel.value = name;
   }
 
   // ------------------------------------------------------------------ moments

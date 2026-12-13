@@ -873,6 +873,7 @@ class PartyService:
         body = {**self._last(), "source": "studio", "auto": True}
         if self._fetch_on():
             body.pop("target_delay", None)                  # learning ahead keeps its own (short) delay
+        self._connect_chosen_speaker(body)
         if self.studio.cast.cast is not None:
             body["speakers"] = "cast"                       # casting: the room is the Cast speaker
         try:
@@ -884,6 +885,17 @@ class PartyService:
         show = getattr(self.studio, "show_window", None)  # waiting in the background: the window opens and plays the lights
         if show:
             show()
+
+    def _connect_chosen_speaker(self, body: dict) -> None:
+        """The speaker picked under Plays on, connected first, as the Start button does (views.js). A party started from
+        Spotify after the window had closed (and let the speakers go) played on this computer instead (2026-12-13)."""
+        name, cast = self.load_config().get("party_cast_device", ""), self.studio.cast
+        if body.get("speakers") != "cast" or not name or (cast.cast is not None and cast.name == name):
+            return
+        try:
+            cast.connect(name)
+        except Exception as e:  # noqa: BLE001 - the party starts anyway, on this computer, and says why
+            self.auto_error = f"{name}: {type(e).__name__}: {e}"
 
     def _opener_room(self) -> dict | None:
         """The opening song as the phone remote shows it in the room (one of your saved shows, from disk)."""

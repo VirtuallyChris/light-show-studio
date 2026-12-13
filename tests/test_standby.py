@@ -119,7 +119,7 @@ class TestTheWindowClosing(unittest.TestCase):
             opened.assert_not_called()
             s.ws_clients = 0
             s.show_window()
-            opened.assert_called_once_with("http://127.0.0.1:8799/")
+            opened.assert_called_once_with("http://127.0.0.1:8799/#editor")                 # on the live show
 
 
 class TestBackInTheBackground(unittest.TestCase):
@@ -147,9 +147,30 @@ class TestMusicPlayedToItInTheBackground(unittest.TestCase):
         from lightshow.studio.party_service import PartyService
         shown = []
         svc = SimpleNamespace(_last=lambda: {}, _fetch_on=lambda: False, _start=lambda body: None, auto_error="x",
-                              studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)))
+                              studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)), _connect_chosen_speaker=lambda body: None)
         PartyService._auto_start(svc)
         self.assertEqual((svc.auto_error, shown), ("", [1]))
+
+    def started(self, last, chosen, connected=None):
+        from lightshow.studio.party_service import PartyService
+        cast = SimpleNamespace(cast=connected, name=connected or "", connects=[])
+        cast.connect = lambda name: (cast.connects.append(name), setattr(cast, "cast", name), setattr(cast, "name", name))
+        bodies = []
+        svc = SimpleNamespace(_last=lambda: dict(last), _fetch_on=lambda: False, _start=bodies.append, auto_error="",
+                              load_config=lambda: {"party_cast_device": chosen},
+                              studio=SimpleNamespace(cast=cast, show_window=lambda: None))
+        svc._connect_chosen_speaker = lambda body: PartyService._connect_chosen_speaker(svc, body)
+        PartyService._auto_start(svc)
+        return cast.connects, bodies[0]["speakers"]
+
+    def test_it_plays_on_the_speakers_picked_under_plays_on(self):
+        self.assertEqual(self.started({"speakers": "cast"}, "Everywhere"), (["Everywhere"], "cast"))
+
+    def test_speakers_already_connected_are_left_as_they_are(self):
+        self.assertEqual(self.started({"speakers": "cast"}, "Everywhere", connected="Everywhere"), ([], "cast"))
+
+    def test_this_computer_picked_connects_nothing(self):
+        self.assertEqual(self.started({"speakers": "pc"}, "Everywhere"), ([], "pc"))
 
     def test_a_party_that_could_not_start_opens_nothing(self):
         from lightshow.studio.party_service import PartyService
@@ -158,7 +179,7 @@ class TestMusicPlayedToItInTheBackground(unittest.TestCase):
         def fail(body):
             raise PermissionError("sign in to Spotify first")
         svc = SimpleNamespace(_last=lambda: {}, _fetch_on=lambda: False, _start=fail, auto_error="",
-                              studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)))
+                              studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)), _connect_chosen_speaker=lambda body: None)
         PartyService._auto_start(svc)
         self.assertEqual(shown, [])
         self.assertIn("sign in", svc.auto_error)
