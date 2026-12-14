@@ -892,6 +892,17 @@ class TestSpeakerPause(unittest.TestCase):
         self.assertIsNone(e.keep_playing())
         self.assertEqual(self.calls, [])
 
+    def test_speakers_spotify_was_cast_to_are_never_played_over(self):
+        """The user picked the speakers in Spotify on the phone: the party's stream must not take them back."""
+        e, cast = self.engine("IDLE")
+        cast.taken = lambda: True
+        for _ in range(4):
+            self.assertIsNone(e.keep_playing())
+        cast.state = "PAUSED"
+        self.assertIsNone(e.keep_playing())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sum("another app took the speaker" in m for m in e.log), 1)      # said once
+
     def test_stopped_on_the_speaker_gets_a_fresh_stream(self):
         e, cast = self.engine("IDLE")
         self.assertIsNone(e.keep_playing())
@@ -1009,6 +1020,20 @@ class TestClosingHush(unittest.TestCase):
         self.assertFalse(svc.hush())
         svc.engine = None
         self.assertFalse(svc.hush())                                       # no party: nothing to stop
+
+    def test_a_party_over_because_the_music_moved_leaves_spotify_playing(self):
+        from lightshow.studio.party_service import PartyService
+        calls = []
+
+        class Eng:
+            show_moment_hold = False
+
+            def hold(self, why="", pause_spotify=True):
+                calls.append(pause_spotify)
+        svc = PartyService.__new__(PartyService)
+        svc.engine, svc.moved_away = Eng(), True
+        self.assertTrue(svc.hush())
+        self.assertEqual(calls, [False])                                   # the phone's music plays on
 
 
 class TestPausedSpeakerAsksAgain(unittest.TestCase):

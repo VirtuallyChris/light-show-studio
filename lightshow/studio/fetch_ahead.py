@@ -321,6 +321,7 @@ class FetchAhead:
         self.checked: dict[str, bool] = {}
         self.order: list[str] = []                    # the party's queue as last handed over (ids, next first)            # track id -> learned without anything failing (see _learned_well)
         self.threads: list[threading.Thread] = []
+        self.gen = 0                                  # one more each time a party stops (forget): older work is dropped
 
     # -- what to learn ------------------------------------------------------------------------------
     def _measure_copy(self, track, path: str) -> None:
@@ -399,9 +400,26 @@ class FetchAhead:
             self.failed[track.id] = (self.clock() + 24 * 3600, track.label, "Spotify plays another version")
 
     def forget(self) -> None:
-        """Drop what is waiting (a party stopped): what is under way finishes."""
+        """A party stopped: nothing more is learned. What waits is dropped; a copy already downloaded is kept
+        for next time (when copies are kept) and never analysed now, and the download under way is dropped
+        the same way when it is done. The studio then stops the models (kill_all), so they leave the
+        graphics card: a song downloaded before the stop started them again afterward, and they stayed
+        loaded with the studio in the background (2026-12-13)."""
         with self.lock:
+            self.gen += 1
             self.waiting.clear()
+            dropped, self.ready = list(self.ready), deque()
+            self.lock.notify_all()
+        for track, folder, path in dropped:
+            self._set_aside(track, folder, path)
+
+    def _set_aside(self, track, folder: str, path: str) -> None:
+        """A copy downloaded for a party that has stopped: kept for next time (when copies are kept), not learned."""
+        try:
+            if path and os.path.exists(path):
+                self._keep_copy(track, path)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def state_of(self, track_id: str) -> tuple[str, str] | None:
         """Where a song stands: ("analyzing" | "queued" | "failed", why), or None (nothing to do)."""
@@ -450,6 +468,7 @@ class FetchAhead:
                 if not self._wanted_now(track):
                     continue
                 self.busy["download"] = track
+                gen = self.gen
             folder = tempfile.mkdtemp(prefix="lss-ahead-")
             t_dl = self.clock()
             try:
@@ -461,8 +480,11 @@ class FetchAhead:
                 kept = self.kept_copy(track)
                 if kept:                                 # kept from before (party_keep_youtube_copies): no download
                     with self.lock:
-                        self.ready.append((track, folder, kept))
-                        self.lock.notify_all()
+                        if gen == self.gen:
+                            self.ready.append((track, folder, kept))
+                            self.lock.notify_all()
+                            continue
+                    shutil.rmtree(folder, ignore_errors=True)
                     continue
                 path, why = None, ""
                 spent = {"search": 0.0, "conversion": 0.0}       # where the time went (the log line below)
@@ -510,8 +532,12 @@ class FetchAhead:
                 self.log(f"[learn ahead] {track.label}: copy downloaded in {took:.0f} s (search {spent['search']:.1f}, "
                          f"download {took - spent['search'] - spent['conversion']:.1f}, conversion {spent['conversion']:.1f})")
                 with self.lock:
-                    self.ready.append((track, folder, path))
-                    self.lock.notify_all()
+                    late = gen != self.gen               # the party stopped while it downloaded
+                    if not late:
+                        self.ready.append((track, folder, path))
+                        self.lock.notify_all()
+                if late:
+                    self._set_aside(track, folder, path)
             except Exception as e:  # noqa: BLE001 - the party listens to this one instead
                 shutil.rmtree(folder, ignore_errors=True)
                 self._fail(track, str(e) or type(e).__name__)
@@ -604,6 +630,7 @@ class FetchAhead:
                 self.ready.remove(best)
                 track, folder, path = best
                 self.busy["analyse"] = track
+                gen = self.gen
                 self.lock.notify_all()
             try:
                 t0 = self.clock()
@@ -619,7 +646,11 @@ class FetchAhead:
                 kept = self._keep_copy(track, path)
                 self.log(f"[learn ahead] {track.label}: learned in {self.clock() - t0:.0f} s, the copy {'kept' if kept else 'deleted'}")
             except Exception as e:  # noqa: BLE001
-                self._fail(track, f"{type(e).__name__}: {e}")
+                if gen != self.gen:                            # the party stopped and the models with it: not a failure
+                    self._keep_copy(track, path)
+                    self.log(f"[learn ahead] {track.label}: stopped with the party")
+                else:
+                    self._fail(track, f"{type(e).__name__}: {e}")
             finally:
                 shutil.rmtree(folder, ignore_errors=True)      # the copy goes at once (unless kept): only the numbers stay
                 with self.lock:

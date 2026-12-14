@@ -63,6 +63,34 @@ class TestFetchAhead(unittest.TestCase):
             ev.wait(0.02)
         return cond()
 
+    def test_a_stopped_party_learns_nothing_more_not_even_a_song_downloading(self):
+        """The models must not start again after the party (they stayed on the graphics card, 2026-12-13)."""
+        f, lib, folders, order = self.make()
+        go = threading.Event()
+        plain = f.download
+
+        def download(t, folder):
+            path = plain(t, folder)
+            if t.id == "t1":
+                f.forget()                                                 # the party stops while it downloads
+            go.set()
+            return path
+        f.download = download
+        f.submit([track(1), track(2)])
+        self.assertTrue(self.wait(lambda: go.is_set() and f.idle()))
+        self.assertEqual(len(lib.learned), 0)                              # never analysed
+        self.assertEqual(order, ["t1"])                                    # nothing after it downloaded
+        self.assertTrue(all(not os.path.exists(d) for d in folders))
+
+    def test_forget_drops_copies_waiting_to_be_learned(self):
+        import tempfile
+        f, lib, folders, order = self.make()
+        folder = tempfile.mkdtemp(prefix="lss-test-")
+        f.ready.append((track(5), folder, os.path.join(folder, "t5.flac")))
+        f.forget()
+        self.assertEqual(len(f.ready), 0)
+        self.assertFalse(os.path.exists(folder))
+
     def test_queued_songs_are_learned_in_order_and_the_copies_deleted(self):
         f, lib, folders, order = self.make()
         n = f.submit([track(1), track(2), track(9), track(3)])

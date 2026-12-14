@@ -732,7 +732,12 @@ class Studio:
     # -- rooms ---------------------------------------------------------------------------
     async def _rooms_at_start(self, app):
         """A room left off last time stays off: its speakers go quiet again (in the background). The moments' shows are analysed now too, so a tapped moment never waits for it."""
-        asyncio.get_running_loop().run_in_executor(None, self._warm_show_moments)
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, self._warm_show_moments)
+        # rooms switched off after a party's microphone check (Rooms.quiet_after_check, from any thread): the lights follow
+        self.rooms.on_change = lambda: asyncio.run_coroutine_threadsafe(self.apply_rooms(), loop)
+        if not self.read_only:
+            self.rooms.rooms_back_on()                     # the last party's, if the studio was closed by force
         if any(not r["on"] and r["speakers"] for r in self.rooms.list()):
             asyncio.get_running_loop().run_in_executor(None, self.rooms.sync_speakers)
 

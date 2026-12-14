@@ -20,9 +20,7 @@ import time
 import uuid
 
 FADE_S = 5.0                                        # the lights' fade; speakers mute and unmute at once
-# What may be running on a speaker the studio touches: nothing, the backdrop, or the Default Media Receiver
-# (the studio's own stream plays in it). Anything else (Spotify, YouTube...) is someone else casting.
-OURS_OR_IDLE = {None, "", "E8C28D3C", "CC1AD845"}
+from .cast import OURS_OR_IDLE  # noqa: E402 - what may run on a speaker the studio touches (cast.py)
 
 
 def clean(rooms) -> list[dict]:
@@ -59,6 +57,7 @@ class Rooms:
         self._set_at: dict[str, float] = {}              # when each was last sent its level again
         self._sent_at: dict[str, float] = {}             # when the studio last set each one
         self.quiet: set[str] = set()                     # muted for the rest of this party (quiet_after_check)
+        self.on_change = None                            # rooms switched here: the server brings the lights in line
 
     # -- the rooms --------------------------------------------------------------------------------
     def list(self) -> list[dict]:
@@ -276,19 +275,53 @@ class Rooms:
         return did
 
     def quiet_after_check(self, names, wait: bool = False) -> set[str]:
-        """Mute these for the rest of the party (config.json party_quiet_after_sync): speakers by name, or a room's by
-        its name. They play while the microphone lines the party up, then go quiet. Returns those newly muted."""
-        rooms = {r["name"].lower(): r["speakers"] for r in self.list()}
-        speakers = {s for n in names for s in rooms.get(str(n).lower(), [str(n)])}
+        """Once the microphone has lined the party up (config.json party_quiet_after_sync): a room named there is
+        switched off for the rest of the party (its lights leave the show, its speakers mute), a speaker named
+        there mutes. They play while the microphone listens, so it hears the music. Returns the names newly quiet;
+        all of it comes back when the party lets the speakers go (rooms_back_on, unmute_all)."""
+        by_name = {r["name"].lower(): r for r in self.list()}
+        rooms = [by_name[str(n).lower()] for n in names if str(n).lower() in by_name]
+        speakers = {str(n) for n in names if str(n).lower() not in by_name}
         new = speakers - self.quiet
-        if new:
-            self.quiet |= new
+        switched = [r for r in rooms if r["on"]]
+        if switched:
+            with self.lock:
+                cfg = self.load_config()
+                off = cfg.setdefault("party_rooms_off", [])
+                off += [r["id"] for r in switched if r["id"] not in off]
+                self.save_config(cfg)
+            for r in switched:
+                self.set_on(r["id"], False)
+        self.quiet |= new
+        if new or switched:
             self.sync_speakers(wait=wait)
-        return new
+        if switched and callable(self.on_change):
+            self.on_change()
+        return new | {r["name"] for r in switched}
+
+    def rooms_back_on(self) -> bool:
+        """The rooms quiet_after_check switched off for a party, on again (kept in config.json party_rooms_off, so
+        a studio that was closed by force puts them back when it starts). Whether any was."""
+        ids = list(self.load_config().get("party_rooms_off") or [])
+        if not ids:
+            return False
+        with self.lock:
+            cfg = self.load_config()
+            cfg.pop("party_rooms_off", None)
+            self.save_config(cfg)
+        for rid in ids:
+            self.set_on(rid, True)
+        if callable(self.on_change):
+            self.on_change()
+        return True
 
     def unmute_all(self) -> None:
         """The studio is quitting: every speaker a room muted plays again at its own level, at once."""
         self.quiet = set()                               # (the next party's microphone check hears them again)
+        try:
+            self.rooms_back_on()                         # rooms switched off after the microphone check
+        except Exception:  # noqa: BLE001 - the speakers come back regardless
+            pass
         if not self.touch or self.cast is None:
             return
         for name, level in self.muted().items():

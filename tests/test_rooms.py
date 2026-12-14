@@ -110,17 +110,44 @@ class TestSpeakers(unittest.TestCase):
         self.assertFalse(self.home.muted)
         self.assertEqual(self.home.chimes, 2)                          # muted, then the new level (which unmutes)
 
-    def test_after_the_microphone_check_named_speakers_and_rooms_go_quiet(self):
+    def test_after_the_microphone_check_named_speakers_mute_and_named_rooms_switch_off(self):
         bedroom = FakeSpeaker(0.3)
         self.r.cast.speakers["Bedroom Home"] = bedroom
-        new = self.r.quiet_after_check(["living room", "Bedroom Home"], wait=True)      # a room by its name, a speaker by its own
-        self.assertEqual(new, {"Living Home", "Bedroom Home"})
+        changed = []
+        self.r.on_change = lambda: changed.append(1)
+        new = self.r.quiet_after_check(["living room", "Bedroom Home", "Bathroom Home"], wait=True)  # a room, speakers (one away)
+        self.assertEqual(new, {"Living room", "Bedroom Home", "Bathroom Home"})
         self.assertTrue(self.home.muted and bedroom.muted)
-        self.assertEqual(self.r.list()[0]["on"], True)                        # the room stays on: its lights still play
-        self.assertEqual(self.r.quiet_after_check(["Bedroom Home"]), set())   # once
-        self.r.unmute_all()                                                   # the party lets go: they play again
+        self.assertFalse(self.r.list()[0]["on"])                              # the room is off: its lights leave the show too
+        self.assertEqual(changed, [1])                                        # (the server brings the lights in line)
+        self.assertEqual(self.r.quiet_after_check(["Bedroom Home", "Living room"]), set())   # once
+        self.r.unmute_all()                                                   # the party lets go: all of it back
         self.assertFalse(self.home.muted or bedroom.muted)
+        self.assertTrue(self.r.list()[0]["on"])
         self.assertEqual(self.r.quiet, set())
+        self.assertNotIn("party_rooms_off", self.st.load())
+
+    def test_a_room_already_off_stays_off_after_the_party(self):
+        self.r.set_on(self.rid, False)
+        self.assertEqual(self.r.quiet_after_check(["Living room"], wait=True), set())
+        self.r.unmute_all()
+        self.assertFalse(self.r.list()[0]["on"])                              # the user's own switch, left as it was
+
+    def test_a_room_switched_off_for_a_party_comes_back_after_a_forced_close(self):
+        self.r.quiet_after_check(["Living room"], wait=True)
+        st2 = Rooms(self.st.load, self.st.save, FakeCast({}))                 # the studio starts again
+        self.assertTrue(st2.rooms_back_on())
+        self.assertTrue(st2.list()[0]["on"])
+        self.assertFalse(st2.rooms_back_on())
+
+    def test_a_speaker_playing_in_the_everywhere_group_is_ours_to_mute(self):
+        """In a group each speaker shows the receiver as 705D30C6 (seen on the user's speakers): still the party."""
+        bedroom = FakeSpeaker(0.3)
+        bedroom.status.app_id = "705D30C6"
+        self.r.cast.speakers["Bedroom Home"] = bedroom
+        self.assertEqual(self.r.quiet_after_check(["Bedroom Home"], wait=True), {"Bedroom Home"})
+        self.assertTrue(bedroom.muted)
+        self.assertEqual(self.r.muted(), {"Bedroom Home": 0.3})
 
     def test_quitting_unmutes(self):
         self.r.set_on(self.rid, False)

@@ -15,6 +15,11 @@ import time
 
 from . import audiotrim
 
+# What may be running on a speaker the studio plays on: nothing, the backdrop, or the Default Media Receiver
+# (the studio's own stream plays in it). A speaker playing as part of a group (Everywhere) shows the
+# receiver as 705D30C6, the group itself CC1AD845. Anything else (Spotify, YouTube...) is someone else casting.
+OURS_OR_IDLE = {None, "", "E8C28D3C", "CC1AD845", "705D30C6"}
+
 CONTENT_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac", ".ogg": "audio/ogg",
                  ".m4a": "audio/mp4", ".aiff": "audio/aiff", ".aif": "audio/aiff", ".opus": "audio/ogg"}
 
@@ -128,15 +133,24 @@ class CastManager:
         self._poller.start()
         return self.status()
 
+    def taken(self) -> bool:
+        """Another app has the speaker now: Spotify (or YouTube...) was cast to it from a phone. The studio's
+        stream is gone, and the speaker is theirs: never paused, stopped or played over (it re-cast over Spotify
+        the moment the user picked the speakers in Spotify, 2026-12-13)."""
+        st = getattr(self.cast, "status", None) if self.cast is not None else None
+        return st is not None and getattr(st, "app_id", None) not in OURS_OR_IDLE
+
     def disconnect(self) -> None:
         self._stop_poll.set()
+        taken = self.taken()
         cast, self.cast = self.cast, None     # detach first so status() and the poller see it gone
-        if cast is not None:
+        if cast is not None and not taken:    # (someone else's music there plays on)
             try:
                 cast.media_controller.stop()
                 time.sleep(0.3)                # let the stop reach the speaker before dropping the socket
             except Exception:  # noqa: BLE001
                 pass
+        if cast is not None:
             try:
                 cast.disconnect(timeout=3)
             except Exception:  # noqa: BLE001
@@ -232,12 +246,12 @@ class CastManager:
         return self.status()
 
     def pause(self) -> dict:
-        if self.cast is not None:
+        if self.cast is not None and not self.taken():
             self.cast.media_controller.pause()
         return self.status()
 
     def resume(self) -> dict:
-        if self.cast is None:
+        if self.cast is None or self.taken():
             return self.status()
         # A session the speaker dropped while paused cannot be resumed, only reloaded.
         if self.state not in ("PLAYING", "PAUSED", "BUFFERING") and self.media_path:
@@ -254,7 +268,7 @@ class CastManager:
         return self._load(t)
 
     def stop(self) -> dict:
-        if self.cast is not None:
+        if self.cast is not None and not self.taken():
             try:
                 self.cast.media_controller.stop()
             except Exception:  # noqa: BLE001

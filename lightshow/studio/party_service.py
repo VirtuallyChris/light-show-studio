@@ -96,6 +96,7 @@ class PartyService:
         self._syncing = False
         self._auto_sync_off = False
         self._sync_retry_at = 0.0
+        self.moved_away = False                         # this party ended because Spotify moved to another device
         self._synced_start = None
         self._served: dict[str, float] = {}             # stream sid -> seconds of audio sent
         self._found_genre: dict[str, dict] = {}         # track id -> what its analysis found (_found)
@@ -277,10 +278,13 @@ class PartyService:
         self.engine.say(f"party started: {self.mode}, aiming {cfg.target_delay:.0f}s behind")
         self.source = "demo" if demo else body.get("source", "app")
         self.auto_started = bool(body.get("auto"))
+        self.moved_away = False
         rooms = getattr(self.studio, "rooms", None)
-        if rooms is not None and rooms.quiet:                # muted after the last party's microphone check: back for this one's
-            rooms.quiet = set()
-            rooms.sync_speakers()
+        if rooms is not None:                                # quiet after the last party's microphone check: back for this one's
+            back = rooms.rooms_back_on() if hasattr(rooms, "rooms_back_on") else False
+            if rooms.quiet or back:
+                rooms.quiet = set()
+                rooms.sync_speakers()
         if body.get("playlist_learning"):
             self.mode = "Learning a playlist: learning songs, nothing plays in the room"
         if not demo and not body.get("playlist_learning"):             # a learning a playlist never becomes the party you start next
@@ -458,7 +462,10 @@ class PartyService:
         eng = self.engine
         if eng is None or eng.show_moment_hold:
             return False
-        eng.hold("the studio is closing: the music stops")
+        if getattr(self, "moved_away", False):         # the music went to another device: it plays on there
+            eng.hold("the music moved to another device: the room stops, the music plays on there", pause_spotify=False)
+        else:
+            eng.hold("the studio is closing: the music stops")
         self._hushed = True
         return True
 
@@ -490,6 +497,7 @@ class PartyService:
         if self.auto_started:
             self._moved_seen = getattr(self, "_moved_seen", 0) + 1
             if self._moved_seen == 2:
+                self.moved_away = True                       # (the music is left playing where it went)
                 eng.say(f"Spotify moved to {dev}: the party is over")
                 self.studio.close_window(f"Spotify moved to {dev}: party over, window closed.")
             return last

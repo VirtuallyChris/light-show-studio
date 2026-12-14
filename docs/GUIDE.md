@@ -879,8 +879,9 @@ Each track is one of three kinds:
      waits in the background with no window, so Light Show Studio is always in
      Spotify's list of devices. Playing to it starts the party and opens the
      window on the song's live show, playing on the speakers picked under
-     **Plays on**. Moving the music to another device in Spotify ends that
-     party and closes the window, and so does closing the window yourself;
+     **Plays on**. Moving the music to another device in Spotify (your phone,
+     or the speakers themselves) ends that party, leaves the music playing
+     there, and closes the window, and so does closing the window yourself;
      either way the studio goes back to waiting rather than quitting. On
      Windows its icon sits in the notification area: click it to open the
      window, or right-click it and choose **Quit** to stop it until you next
@@ -1313,10 +1314,11 @@ over. **Sync check** in Settings, Fine tuning, measures it again against the rel
 buffer. It listens until two clear readings agree, and says so rather than
 guessing when the music is too repetitive to tell one beat from the next.
 
-If the microphone sits in a room you don't want the party in, list that room's speakers (or the room, by
-its name) under `party_quiet_after_sync` in `config.json`, for example `["Bedroom Home", "Office"]`. They
-play while the party's sync check listens, so the microphone can hear the music, then mute for the rest of
-the party. They play again once the party lets go of the speakers.
+If the microphone sits in a room you don't want the party in, list it under `party_quiet_after_sync` in
+`config.json`, for example `["Office", "Bedroom Home"]`. Everything listed plays while the party's sync check
+listens, so the microphone can hear the music. Then a room named there switches off for the rest of the party
+(its lights leave the show and its speakers mute), and a speaker named there mutes. All of it comes back once
+the party lets go of the speakers.
 
 **Silent demo.** **Silent demo** in Settings, Fine tuning, runs the whole thing on synthetic songs with a
 pretend Spotify: no sound, no speakers, no sign-in. It is the quickest way to

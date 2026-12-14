@@ -921,6 +921,7 @@ class PartyEngine:
         self._paused_room: float | None = None         # where the room was when Spotify paused
         self._paused_at: float | None = None           # and when
         self._speaker_dropped = False                  # the speaker ended its Cast session during that pause
+        self._speakers_taken = False                   # another app (Spotify cast from a phone) has the speakers
         self._resume_watch = None                      # (when, room) at a resume: has the room moved on since?
         self._resumed_at = -1e9                        # when the speakers last just resumed (keep_delay waits)
         self._duck_fresh = False                       # the music turned down or up while paused: a fresh stream on resume
@@ -1261,6 +1262,15 @@ class PartyEngine:
         the target delay. (Its "back" asks for the stream again: restarted where the room was, see
         party_service.stream.)"""
         cast = getattr(self.output, "cast", None)
+        taken = getattr(cast, "taken", None)
+        if callable(taken) and taken():
+            # Spotify (or another app) was cast to the speakers from a phone: they are theirs now, never played over
+            if not getattr(self, "_speakers_taken", False):
+                self._speakers_taken = True
+                self.say("another app took the speaker (Spotify cast to it?): the party leaves it alone")
+            self._idle_seen = 0
+            return None
+        self._speakers_taken = False
         with self.lock:
             if (cast is not None and self.streaming and self.gate.paused and not self.show_moment_hold and not self._speaker_dropped
                     and self._paused_room is not None and getattr(cast, "state", "") not in self.SPEAKER_LIVE):
@@ -1409,7 +1419,7 @@ class PartyEngine:
             self.output.stop()
 
     # ------------------------------------------------------------------ moments
-    def hold(self, why: str = "a moment has the speakers: the room holds where it is") -> float | None:
+    def hold(self, why: str = "a moment has the speakers: the room holds where it is", pause_spotify: bool = True) -> float | None:
         """A moment stops the party (or the studio is closing): the room stops at once, where it is, and
         Spotify is paused (the buffer is held, as for a pause on the phone). Returns where the room stopped."""
         with self.lock:
@@ -1421,6 +1431,8 @@ class PartyEngine:
             self.held_at, self.show_moment_hold, self.music_back = rc, True, False
             self.say(why)
         self.relay.hold()                                # (what Spotify plays as it pauses: see Relay.hold)
+        if not pause_spotify:                            # (the music moved to another device: it plays on there)
+            return rc
         try:
             self.spotify.pause()
         except Exception:  # noqa: BLE001 - nothing playing, or not Premium: the room is held regardless
