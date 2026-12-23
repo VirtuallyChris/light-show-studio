@@ -130,7 +130,10 @@ below can be typed as `lightshow ...` from this directory (`.\lightshow ...` in 
 **Double-click `Light Show Studio.vbs`** to open the studio like an app: one
 window appears and nothing else. The server runs invisibly behind it, with no
 console window or taskbar entry, and shuts itself down a few seconds after you
-close the studio window. Its messages go to `studio.log` in this folder. A
+close the studio window. Its messages go to `studio.log` in this folder, each with its
+date and time and on disk at once, so they are there however the studio ended (the next
+start says so if it never closed properly). Each party is also kept second by second in
+`logs/party-<date>.csv`, the last 30 of them: where Spotify, the room and the speakers were. A
 second double-click while it is running just opens another window on the same
 studio. `studio.cmd` is the same thing from a terminal, with the output visible.
 

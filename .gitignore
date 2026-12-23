@@ -11,6 +11,7 @@ config.json
 studio.log
 models.log
 *.log.1
+logs/
 # made by the model environment when SongFormer loads (songformer_infer.load_model)
 lightshow/studio/_stubs/
 

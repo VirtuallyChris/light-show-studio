@@ -30,7 +30,7 @@ from .party_service import PartyService
 from .rooms import Rooms, FADE_S
 from .review import Review
 from .show_moments import ShowMomentRunner, LiveHooks
-from . import addons, config_names
+from . import addons, config_names, journal
 from .doorbell import Doorbell
 from ..appdirs import data_dir, move_data, popen_outside
 
@@ -1131,6 +1131,7 @@ class Studio:
             pass
         from . import tray
         tray.stop(getattr(self, "_tray", None))           # (or it lingers in the notification area until hovered)
+        journal.closed(self.port)
         os._exit(0)
 
     async def closing(self, request):
@@ -1794,9 +1795,8 @@ def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
     if sys.stdout is None:
         # Started without a console (pythonw, the hidden launcher, the packaged app): keep a log
         # in the data folder instead of losing every message.
-        log = open(os.path.join(DATA, "studio.log"), "a", encoding="utf-8", buffering=1)
-        sys.stdout = sys.stderr = log
-        print(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} studio starting (hidden)")
+        sys.stdout = sys.stderr = journal.open_log(os.path.join(DATA, "studio.log"))
+        print("--- studio starting (hidden)")
     os.makedirs(SHOWS_DIR, exist_ok=True)
     url = f"http://127.0.0.1:{port}/"
     from .updates import port_busy
@@ -1811,6 +1811,7 @@ def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
         else:
             webbrowser.open(url)
         return
+    journal.started(port)
     studio = Studio(port=port, quit_when_closed=app_window and not stay, lights=lights, player=player, standby=standby)
     if not lights:
         print("Lights are disabled in this copy of the studio.")
@@ -1827,3 +1828,4 @@ def run(host: str = "0.0.0.0", port: int = 8765, open_browser: bool = True,
     from . import priority
     priority.high_thread()          # this thread relays every light frame: it goes before the analysis threads
     web.run_app(studio.app, host=host, port=port, print=None)
+    journal.closed(port)

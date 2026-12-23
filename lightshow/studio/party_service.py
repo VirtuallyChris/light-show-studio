@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import web
 
+from . import journal
 from . import loopback
 from . import priority
 from . import webjson
@@ -270,7 +271,7 @@ class PartyService:
         segment_fn = structure_model.run_audio if structure_model.available() else None
         self.engine = PartyEngine(relay, spotify, library, output, gate, cfg, genre_fn=genre_fn, segment_fn=segment_fn)
         if not demo:                                         # kept in studio.log too: it was gone with the party, just when it was needed
-            self.engine.keep_log = lambda line: print(f"[party] {line}", flush=True)
+            self.engine.keep_log = lambda line: print(f"[party] {line[9:]}", flush=True)     # (the log puts the time to it)
             priority.process(priority.ABOVE_NORMAL)          # ahead of a render or a game while people listen (_stop: normal again)
         if self._music_gain() < 1.0:
             relay.set_duck(0.0, 0.0, self._music_gain())         # (started while a mode has the music down: down from the start)
@@ -282,6 +283,9 @@ class PartyService:
         self.mode = ("demo" if demo else "spotify") + (" to " + output.name if where in ("cast", "pc") else ", preview only (no speakers)")
         self.runner.start()
         threading.Thread(target=self._keep_levels, args=(self.engine,), daemon=True, name="keep-levels").start()
+        if not demo and not body.get("playlist_learning"):   # second by second, for looking into it afterwards
+            threading.Thread(target=journal.record_party, args=(self.engine, lambda e=self.engine: self.engine is e, self.capture),
+                             daemon=True, name="party-record").start()
         threading.Thread(target=self._keep_on_studio, args=(self.engine,), daemon=True, name="keep-on-studio").start()
         if demo:
             self.demo.start()
@@ -571,6 +575,8 @@ class PartyService:
         was = self.engine
         self.engine = self.runner = self.capture = self.demo = None
         if was is not None:
+            if getattr(was, "keep_log", None) is not None:
+                print(f"[party] over: {getattr(was, 'serial', 0)} songs")
             priority.process(priority.NORMAL)
             rooms = getattr(self.studio, "rooms", None)
             if rooms is not None:

@@ -1539,7 +1539,6 @@ class PartyEngine:
             self.say(f"Spotify's pause mended: {info['cut_s']:.2f}s it played twice left out (match {info['match']:.2f}){gap}")
         else:
             self.say(f"Spotify's pause: nothing played twice found (best match {info['match']:.2f}), joined{gap}")
-        print(f"[party] {self.log[-1][9:]}")                # (in studio.log too: the party's own log goes with the studio)
         if around is None:
             return
         sr, d = self.relay.sr, self.seam_dir

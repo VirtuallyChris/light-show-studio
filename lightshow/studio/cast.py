@@ -50,6 +50,7 @@ class CastManager:
         self.media_path = ""       # local file behind the stream, for reloading at a new point
         self.media_root = ""       # stream URL without its start parameter
         self.title = ""
+        self.reported = 0.0        # the speaker's last word on its position, as it said it (journal.py)
         self._reports: list = []   # (when it came, its position minus that) of the last REPORTS_S, while playing
         self._playing_since = None # when the first of an unbroken run of them came
         self.on_release = None     # called when the studio lets go of the speakers (Rooms.unmute_all)
@@ -189,7 +190,7 @@ class CastManager:
             # can be picked up where it stopped.
             self.state = state
             return
-        now = time.monotonic()
+        now, self.reported = time.monotonic(), when
         if state == "PLAYING":
             when = self._furthest(when, now)
         else:
