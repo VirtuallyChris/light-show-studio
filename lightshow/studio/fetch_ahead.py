@@ -638,8 +638,9 @@ class FetchAhead:
                 a = self.analyze(path, os.path.join(folder, "cache"), **({"urgent": True} if urgent else {}))
                 self.library.save_learned(track, a, source="youtube")
                 self._measure_copy(track, path)
-                self._lyrics(track, path)
-                self._features(track, path)
+                for step in (self._lyrics, self._features):    # (each uses the models: not once the party is over)
+                    if gen == self.gen:
+                        step(track, path)
                 self.checked[track.id] = True                  # learned again: not again this run, whatever it says
                 with self.lock:
                     self.learned_now += 1

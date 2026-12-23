@@ -138,11 +138,15 @@ def _child_log(what: str):
 
 
 WORKERS: list = []                     # every model worker made (see kill_all)
+KILLS = [0]                            # how many times kill_all has run: a request from before the last is never retried
+STOPPED = "stopped with the party"
 
 
 def kill_all() -> None:
-    """Stop every model worker and all it started, the model host included, at once (the studio is
-    closing)."""
+    """Stop every model worker and all it started, the model host included, at once (the studio is closing, or
+    the party is over). A request under way ends with it: retried, as for a worker that died, it started
+    the models all over again, and they stayed on the graphics card (the user, 2026-12-22)."""
+    KILLS[0] += 1
     for w in list(WORKERS):
         try:
             w.kill()
@@ -439,11 +443,26 @@ class ModelWorker:
         self.loaded_gen = HOST.gen
         return True
 
+    def _killed(self, kills: int) -> bool:
+        """Did kill_all run since this request began? Then whatever it started since goes too, and it is not tried
+        again; nor does it count as a model that would not start (the next party needs it at once)."""
+        if kills == KILLS[0]:
+            return False
+        self.failed, self.last_error, self.loaded_gen = "", STOPPED, 0
+        return True
+
     def ask_hosted(self, header: dict, payload: bytes = b""):
         """(reply, payload bytes) from the model host, the model loaded first; (None, b"") if it cannot."""
+        kills = KILLS[0]
         with self.lock:
             for _ in (1, 2):                             # a host that went away is started again, once
-                if not self._start_hosted():
+                if self._killed(kills):
+                    return None, b""
+                ok = self._start_hosted()
+                if self._killed(kills):
+                    HOST.kill()                          # (started while everything was being stopped)
+                    return None, b""
+                if not ok:
                     self.last_error = self.failed
                     return None, b""
                 r, out = HOST.ask(self.name, header, payload, timeout=self.request_timeout)
@@ -473,16 +492,24 @@ class ModelWorker:
         if self.hosted:
             r, _ = self.ask_hosted(header, payload)
             return r.get(self.answer_key) if r else None
+        kills = KILLS[0]
         with self.lock:
             for _ in (1, 2):                             # a worker that died is restarted once
-                if not self._start():
+                if self._killed(kills):
+                    return None
+                ok = self._start()
+                if self._killed(kills):
+                    self.kill()                          # (started while everything was being stopped)
+                    HOST.kill()
+                    return None
+                if not ok:
                     self.last_error = self.failed
                     return None
                 try:
                     self.proc.stdin.write((json.dumps(header) + "\n").encode() + payload)
                     self.proc.stdin.flush()
                     r = self._read(self.request_timeout)
-                except OSError:
+                except (OSError, AttributeError):        # (AttributeError: kill_all took it meanwhile)
                     r = None
                 if r is not None:
                     if "error" in r:
@@ -498,8 +525,16 @@ class ModelWorker:
 
     def warm(self) -> bool:
         """Start the worker (and load its model) now, ahead of the first request."""
+        kills = KILLS[0]
         with self.lock:
-            return self._start()
+            if self._killed(kills):
+                return False
+            ok = self._start()
+            if self._killed(kills):
+                self.kill()
+                HOST.kill()
+                return False
+            return ok
 
     def ask_file(self, path: str):
         return self._ask({"path": os.path.abspath(path)})       # always a full path: the worker changes directory

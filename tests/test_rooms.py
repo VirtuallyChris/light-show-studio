@@ -127,6 +127,33 @@ class TestSpeakers(unittest.TestCase):
         self.assertEqual(self.r.quiet, set())
         self.assertNotIn("party_rooms_off", self.st.load())
 
+    def test_a_check_cut_short_by_the_party_ending_leaves_the_room_on(self):
+        """The Office stayed off: the check finished just after the party had put everything back (2026-12-22)."""
+        self.r.party_over()
+        self.assertEqual(self.r.quiet_after_check(["Living room", "Bedroom Home"], wait=True, still=lambda: False), set())
+        self.assertTrue(self.r.list()[0]["on"])
+        self.assertEqual(self.r.quiet, set())
+
+    def test_the_switch_and_its_note_are_one_save_both_ways(self):
+        saves = []
+        save = self.r.save_config
+        self.r.save_config = lambda cfg: (saves.append((cfg["rooms"][0]["on"], bool(cfg.get("party_rooms_off")))), save(cfg))
+        self.r.sync_speakers = lambda wait=False: []
+        self.r.quiet_after_check(["Living room"])
+        self.r.party_over()
+        self.assertEqual(saves, [(False, True), (True, False)])               # never off without the note to undo it
+
+    def test_stop_brings_the_room_back_while_the_speakers_stay_connected(self):
+        self.r.quiet_after_check(["Living room"], wait=True)
+        self.assertTrue(self.home.muted)
+        self.r.party_over()
+        self.assertTrue(self.r.list()[0]["on"])
+        for _ in range(100):
+            if not self.home.muted:
+                break
+            __import__("time").sleep(0.02)
+        self.assertFalse(self.home.muted)
+
     def test_a_room_already_off_stays_off_after_the_party(self):
         self.r.set_on(self.rid, False)
         self.assertEqual(self.r.quiet_after_check(["Living room"], wait=True), set())

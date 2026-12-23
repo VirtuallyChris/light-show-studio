@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-from . import audio_route, linux_audio, mac_capture
+from . import audio_route, linux_audio, mac_capture, priority
 from .winpaths import local_appdata
 from .updates import clean_env
 from ..appdirs import popen_outside
@@ -134,18 +134,28 @@ def _processes() -> str:
     return "\n".join("\t".join(line.strip().split(None, 1)) for line in out.splitlines() if line.strip())
 
 
-def audio_pids(profile: str = PROFILE) -> list[int]:
-    """The browser's audio processes for the player's profile (normally one)."""
+def browser_listing() -> str:
+    """The running browser processes, as "pid<tab>command" lines ("" if they could not be listed)."""
     if sys.platform != "win32":
-        return parse_audio_pids(_processes(), profile)
+        return _processes()
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
           "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20,
-                             creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        return subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20,
+                              creationflags=subprocess.CREATE_NO_WINDOW).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    return parse_audio_pids(out, profile)
+        return ""
+
+
+def audio_pids(profile: str = PROFILE) -> list[int]:
+    """The browser's audio processes for the player's profile (normally one)."""
+    return parse_audio_pids(browser_listing(), profile)
+
+
+def parse_profile_pids(listing: str, profile: str) -> list[int]:
+    """Every process of the player's own browser (never the user's), from a listing."""
+    rows = (line.partition("\t") for line in listing.splitlines())
+    return [int(pid) for pid, _, cmd in rows if pid.strip().isdigit() and profile.lower() in cmd.lower()]
 
 
 def parse_audio_pids(listing: str, profile: str) -> list[int]:
@@ -300,6 +310,8 @@ class HiddenPlayer:
         self.routed_pid = None
         args = [exe, "--headless=new", f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required", "--disable-features=Translate,TranslateUI",
+                # (a page nobody looks at is otherwise put last in line, and its sound with it)
+                "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
                 f"--user-agent={user_agent(exe)}", self.url]
         try:
             self.proc = popen_outside(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -343,7 +355,9 @@ class HiddenPlayer:
                 elif not pids:
                     self.routed_pid = None
             elif self.running:
-                pids = audio_pids()
+                listing = browser_listing()
+                priority.raise_pids(parse_profile_pids(listing, PROFILE))      # (again each look: the browser sets its own)
+                pids = parse_audio_pids(listing, PROFILE)
                 new = [p for p in pids if p != self.routed_pid]
                 if new:
                     output = self.output_name()

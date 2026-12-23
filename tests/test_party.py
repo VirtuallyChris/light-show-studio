@@ -1021,6 +1021,18 @@ class TestClosingHush(unittest.TestCase):
         svc.engine = None
         self.assertFalse(svc.hush())                                       # no party: nothing to stop
 
+    def test_cuts_in_the_music_are_said_with_how_long_they_were(self):
+        from lightshow.studio.party_service import PartyService
+        said = []
+        eng = types.SimpleNamespace(gate=types.SimpleNamespace(paused=False), say=said.append)
+        svc = PartyService.__new__(PartyService)
+        svc.capture = types.SimpleNamespace(filled=0.0)
+        svc._say_gaps(eng)
+        svc.capture.filled = 1.2
+        svc._say_gaps(eng); svc._say_gaps(eng)                             # said once for each stretch
+        self.assertEqual(len(said), 1)
+        self.assertIn("1.2 s", said[0])
+
     def test_a_party_over_because_the_music_moved_leaves_spotify_playing(self):
         from lightshow.studio.party_service import PartyService
         calls = []

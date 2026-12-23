@@ -15,6 +15,7 @@ import sys
 
 HIGH = 0x00000080                    # process priority classes
 ABOVE_NORMAL = 0x00008000
+NORMAL = 0x00000020
 BELOW_NORMAL = 0x00004000
 
 _WIN = sys.platform == "win32"
@@ -42,6 +43,40 @@ def process(level: int) -> bool:
         return bool(k.SetPriorityClass(k.GetCurrentProcess(), level))
     except Exception:  # noqa: BLE001
         return False
+
+
+def raise_pids(pids, level: int = ABOVE_NORMAL) -> int:
+    """Put other processes of ours (the hidden Spotify player's) ahead of ordinary work, and out of Windows'
+    power saving, which slows programs with no window to look at. How many it worked for. At normal priority a
+    video render on the PC left the player too little time, and every gap in its sound was heard on every
+    speaker at once (the user, 2026-12-22)."""
+    if not _WIN:
+        return 0
+    done = 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Throttling(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+        k = _kernel32()
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        for pid in pids:
+            h = k.OpenProcess(0x0200, False, int(pid))      # PROCESS_SET_INFORMATION
+            if not h:
+                continue
+            try:
+                done += bool(k.SetPriorityClass(h, level))
+                full = Throttling(1, 1, 0)                   # ProcessPowerThrottling: execution speed, never throttled
+                k.SetProcessInformation(h, 4, ctypes.byref(full), ctypes.sizeof(full))
+            finally:
+                k.CloseHandle(h)
+    except Exception:  # noqa: BLE001 - the player runs as before
+        pass
+    return done
 
 
 def audio_thread() -> bool:

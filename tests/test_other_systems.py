@@ -167,6 +167,12 @@ class TestPlayerBrowser(unittest.TestCase):
         for plat in ("darwin", "linux", "win32"):
             self.assertNotIn("Headless", player_browser.user_agent("x", plat, "156.0.1.2"))
 
+    def test_only_the_players_own_browser_is_put_first(self):
+        from lightshow.studio.player_browser import parse_profile_pids
+        listing = ("10\tmsedge.exe --user-data-dir=C:\\x\\lanlightshow\\player\n11\tmsedge.exe --type=renderer --user-data-dir=C:\\X\\lanlightshow\\player\n"
+                   "12\tmsedge.exe --user-data-dir=C:\\Users\\me\\Edge\n\n")
+        self.assertEqual(parse_profile_pids(listing, "C:\\x\\lanlightshow\\player"), [10, 11])
+
     def test_finds_the_audio_process_in_a_listing(self):
         prof = "/home/u/.cache/player"
         listing = "\n".join([f"101\t/opt/chrome --type=utility --utility-sub-type=audio.mojom.AudioService --user-data-dir={prof}",

@@ -956,8 +956,12 @@ class PartyEngine:
         self.segment_fn = segment_fn
 
     def say(self, msg: str) -> None:
-        self.log.append(f"{time.strftime('%H:%M:%S')} {msg}")
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        self.log.append(line)
         del self.log[:-60]
+        keep = getattr(self, "keep_log", None)           # the studio's own log (party_service)
+        if keep is not None:
+            keep(line)
 
     # ---------------------------------------------------------------- where the room is
     def room_capture_time(self) -> float | None:

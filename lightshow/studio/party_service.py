@@ -14,6 +14,7 @@ import time
 from aiohttp import web
 
 from . import loopback
+from . import priority
 from . import webjson
 from .party import CastOutput, PartyEngine, PartyLibrary, PartyRunner, PartySettings, VirtualOutput
 from .loopback import Gate
@@ -184,8 +185,9 @@ class PartyService:
     FETCH_DELAY_S = 5.0
 
     def warm_ahead(self) -> None:
-        """Start the learn-ahead process and load its models now, with the studio, not when a party starts
-        (42 s later, last time, and the first song of the party waited for it). The real studio only."""
+        """Start the learn-ahead process and load its models now, with the studio, not when the first song needs them
+        (42 s later, last time, and the first song of the party waited for it). Again as each party starts: they
+        leave the graphics card when one ends. The real studio only."""
         from . import labeler
         threading.Thread(target=labeler.warm, daemon=True, name="labeler-warm").start()   # (~1 s: not on the first song)
         if self._fetch_on():
@@ -206,6 +208,8 @@ class PartyService:
         ahead = not demo and not body.get("playlist_learning") and self._fetch_on()
         if ahead and "target_delay" not in body:
             body = {**body, "target_delay": float(self.load_config().get("party_fetch_delay", self.FETCH_DELAY_S))}
+        if ahead and getattr(self.studio, "read_only", True) is False:
+            self.warm_ahead()                                # (at once when they are loaded already)
         relay = Relay(sr=44100, channels=2, capacity_s=600.0)
         gate = Gate()
         cfg = PartySettings(target_delay=float(body.get("target_delay", 90.0)), max_gap=float(body.get("max_gap", 6.0)),
@@ -259,6 +263,9 @@ class PartyService:
         genre_fn = WORKER.classify_audio if WORKER.available() else None
         segment_fn = structure_model.run_audio if structure_model.available() else None
         self.engine = PartyEngine(relay, spotify, library, output, gate, cfg, genre_fn=genre_fn, segment_fn=segment_fn)
+        if not demo:                                         # kept in studio.log too: it was gone with the party, just when it was needed
+            self.engine.keep_log = lambda line: print(f"[party] {line}", flush=True)
+            priority.process(priority.ABOVE_NORMAL)          # ahead of a render or a game while people listen (_stop: normal again)
         if self._music_gain() < 1.0:
             relay.set_duck(0.0, 0.0, self._music_gain())         # (started while a mode has the music down: down from the start)
         self.runner = PartyRunner(self.engine, file_status=self._file_status)
@@ -281,10 +288,7 @@ class PartyService:
         self.moved_away = False
         rooms = getattr(self.studio, "rooms", None)
         if rooms is not None:                                # quiet after the last party's microphone check: back for this one's
-            back = rooms.rooms_back_on() if hasattr(rooms, "rooms_back_on") else False
-            if rooms.quiet or back:
-                rooms.quiet = set()
-                rooms.sync_speakers()
+            rooms.party_over()
         if body.get("playlist_learning"):
             self.mode = "Learning a playlist: learning songs, nothing plays in the room"
         if not demo and not body.get("playlist_learning"):             # a learning a playlist never becomes the party you start next
@@ -517,6 +521,14 @@ class PartyService:
             if self.engine is eng:
                 last = self.keep_on_studio_once(eng, last, time.monotonic())
 
+    def _say_gaps(self, eng) -> None:
+        """Sound the player did not deliver in time was recorded as silence, so the room hears cuts: say so."""
+        cap = self.capture
+        filled = getattr(cap, "filled", 0.0) if cap is not None else 0.0
+        new, self._gaps_said = filled - getattr(self, "_gaps_said", 0.0), filled
+        if new > 0.05 and not eng.gate.paused:
+            eng.say(f"the music cut out for {new:.1f} s of the last 5 (the player was not given time: is this computer busy?)")
+
     def _keep_levels(self, eng) -> None:
         """While this party plays, every 5 s: the party's speakers (the rooms that are on, and the one cast to) at
         the levels kept for them (Rooms.keep_levels): one changed in person keeps its new level; one that missed
@@ -528,6 +540,7 @@ class PartyService:
             time.sleep(5.0)
             if self.engine is not eng:
                 return
+            self._say_gaps(eng)
             if not eng.streaming or eng.show_moment_hold or eng.gate.paused:
                 continue
             names = [s for r in rooms.list() if r["on"] for s in r["speakers"]]
@@ -549,7 +562,16 @@ class PartyService:
             self.demo.stop()
         if self.engine:
             self.engine.relay.close()
+        was = self.engine
         self.engine = self.runner = self.capture = self.demo = None
+        if was is not None:
+            priority.process(priority.NORMAL)
+            rooms = getattr(self.studio, "rooms", None)
+            if rooms is not None:
+                try:
+                    rooms.party_over()                       # rooms and speakers quiet since the microphone check
+                except Exception:  # noqa: BLE001 - tried again when the speakers are let go
+                    pass
 
     @staticmethod
     def _same_device(capture: str | None, playback: str | None) -> bool:
@@ -735,7 +757,7 @@ class PartyService:
         if not names or rooms is None:
             return
         try:
-            new = rooms.quiet_after_check(names)
+            new = rooms.quiet_after_check(names, still=lambda: self.engine is e)
         except Exception as ex:  # noqa: BLE001 - the party plays on
             e.say(f"could not mute {', '.join(map(str, names))}: {type(ex).__name__}")
             return

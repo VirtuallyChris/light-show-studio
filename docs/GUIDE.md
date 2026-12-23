@@ -1317,8 +1317,8 @@ guessing when the music is too repetitive to tell one beat from the next.
 If the microphone sits in a room you don't want the party in, list it under `party_quiet_after_sync` in
 `config.json`, for example `["Office", "Bedroom Home"]`. Everything listed plays while the party's sync check
 listens, so the microphone can hear the music. Then a room named there switches off for the rest of the party
-(its lights leave the show and its speakers mute), and a speaker named there mutes. All of it comes back once
-the party lets go of the speakers.
+(its lights leave the show and its speakers mute), and a speaker named there mutes. All of it comes back when
+the party ends.
 
 **Silent demo.** **Silent demo** in Settings, Fine tuning, runs the whole thing on synthetic songs with a
 pretend Spotify: no sound, no speakers, no sign-in. It is the quickest way to

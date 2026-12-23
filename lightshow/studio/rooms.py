@@ -274,25 +274,30 @@ class Rooms:
             kept[name], off[name] = live, 0
         return did
 
-    def quiet_after_check(self, names, wait: bool = False) -> set[str]:
+    def quiet_after_check(self, names, wait: bool = False, still=lambda: True) -> set[str]:
         """Once the microphone has lined the party up (config.json party_quiet_after_sync): a room named there is
         switched off for the rest of the party (its lights leave the show, its speakers mute), a speaker named
         there mutes. They play while the microphone listens, so it hears the music. Returns the names newly quiet;
-        all of it comes back when the party lets the speakers go (rooms_back_on, unmute_all)."""
-        by_name = {r["name"].lower(): r for r in self.list()}
-        rooms = [by_name[str(n).lower()] for n in names if str(n).lower() in by_name]
-        speakers = {str(n) for n in names if str(n).lower() not in by_name}
-        new = speakers - self.quiet
-        switched = [r for r in rooms if r["on"]]
-        if switched:
-            with self.lock:
-                cfg = self.load_config()
-                off = cfg.setdefault("party_rooms_off", [])
-                off += [r["id"] for r in switched if r["id"] not in off]
+        all of it comes back when the party ends (party_over) or lets the speakers go (unmute_all).
+
+        `still`: is that party still on? Asked with the lock held, and the switch and the note of it are one save:
+        a check cut short by the party ending switched the Office off just after everything had been put
+        back, and it stayed off (2026-12-22)."""
+        wanted = {str(n).lower() for n in names}
+        with self.lock:
+            if not still():
+                return set()
+            cfg = self.load_config()
+            rooms = clean(cfg.get("rooms", []))
+            switched = [r for r in rooms if r["on"] and r["name"].lower() in wanted]
+            if switched:
+                for r in switched:
+                    r["on"] = False
+                off = cfg.get("party_rooms_off") or []
+                cfg["rooms"], cfg["party_rooms_off"] = rooms, off + [r["id"] for r in switched if r["id"] not in off]
                 self.save_config(cfg)
-            for r in switched:
-                self.set_on(r["id"], False)
-        self.quiet |= new
+            new = {str(n) for n in names if str(n).lower() not in {r["name"].lower() for r in rooms}} - self.quiet
+            self.quiet |= new
         if new or switched:
             self.sync_speakers(wait=wait)
         if switched and callable(self.on_change):
@@ -302,18 +307,26 @@ class Rooms:
     def rooms_back_on(self) -> bool:
         """The rooms quiet_after_check switched off for a party, on again (kept in config.json party_rooms_off, so
         a studio that was closed by force puts them back when it starts). Whether any was."""
-        ids = list(self.load_config().get("party_rooms_off") or [])
-        if not ids:
-            return False
-        with self.lock:
+        with self.lock:                                  # (one save: nothing can come between the two)
             cfg = self.load_config()
-            cfg.pop("party_rooms_off", None)
+            ids = cfg.pop("party_rooms_off", None) or []
+            if not ids:
+                return False
+            rooms = clean(cfg.get("rooms", []))
+            for r in rooms:
+                r["on"] = r["on"] or r["id"] in ids
+            cfg["rooms"] = rooms
             self.save_config(cfg)
-        for rid in ids:
-            self.set_on(rid, True)
         if callable(self.on_change):
             self.on_change()
         return True
+
+    def party_over(self) -> None:
+        """The party ended, or a new one is starting: what went quiet after its microphone check is back."""
+        with self.lock:
+            had, self.quiet = bool(self.quiet), set()
+        if self.rooms_back_on() or had:
+            self.sync_speakers()
 
     def unmute_all(self) -> None:
         """The studio is quitting: every speaker a room muted plays again at its own level, at once."""

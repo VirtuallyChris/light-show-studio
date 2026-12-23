@@ -617,7 +617,9 @@ class Studio:
                            show_running=lambda: self.output.active, known=lambda: self.known,
                            segments_of=self._light_segments, read_only=self.read_only)
         self.party.player_enabled = player
-        if lights:                                       # the real studio (a test copy loads no models of its own)
+        # the models load with the real studio (a test copy loads none of its own), but not when it starts hidden with
+        # the computer: they sat on the graphics card until the first party was over. A party loads them (_start).
+        if lights and not standby:
             self.party.warm_ahead()
         from .setup import HomeSetup
         self.setup = HomeSetup(self, load_config, save_config, port)

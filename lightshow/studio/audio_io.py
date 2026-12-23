@@ -17,8 +17,8 @@ Each ring holds seconds of audio, so the studio can be busy for a long while
 without anything being lost or heard.
 
 Ring header (int64): 0 frames written, 1 frames read, 2 skip reading to here,
-3 paused, 4 stop, 5 child ready, 6 child failed. Then 256 bytes of error text,
-then the samples.
+3 paused, 4 stop, 5 child ready, 6 child failed, 7 frames of silence put in for sound that
+came too late. Then 256 bytes of error text, then the samples.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import numpy as np
 
 HEADER = 8 * 8
 ERR = 256
-W, R, SKIP, PAUSED, STOP, READY, FAILED = range(7)
+W, R, SKIP, PAUSED, STOP, READY, FAILED, FILLED = range(8)
 FAKE_SOURCE = "__fake_source__"       # tests: a ramp at real speed, no sound card involved
 FAKE_SINK = "__fake_sink__"           # tests: swallows audio at real speed
 
@@ -198,7 +198,7 @@ def _recorder_main(name: str, capacity: int, ch: int, sr: int, device: str | Non
     t.start()
     ring.h[READY] = 1
     t0, margin = time.monotonic(), int(0.25 * sr)
-    orphan = _Orphan()
+    orphan, heard = _Orphan(), False
     try:
         while not ring.h[STOP] and not ring.h[FAILED]:
             if orphan():
@@ -207,6 +207,7 @@ def _recorder_main(name: str, capacity: int, ch: int, sr: int, device: str | Non
             time.sleep(0.01)
             with lock:
                 got, q[:] = list(q), []
+            heard = heard or bool(got)
             due = int((time.monotonic() - t0) * sr)
             for frames in got:                          # late audio covering time already filled is dropped
                 extra = int(ring.h[W]) + len(frames) - (due + margin)
@@ -216,6 +217,8 @@ def _recorder_main(name: str, capacity: int, ch: int, sr: int, device: str | Non
             behind = due - margin - int(ring.h[W])      # the device gave nothing (silence): keep time
             if behind > 0:
                 ring.put(np.zeros((behind, ch), dtype=np.int16))
+                if heard:                               # (before the first sound there is nothing to miss)
+                    ring.h[FILLED] += behind
     finally:
         ring.close()
 
@@ -262,6 +265,15 @@ class ProcessCapture:
         self.stop_flag.clear()
         self.thread = threading.Thread(target=self._collect, daemon=True)
         self.thread.start()
+
+    @property
+    def filled(self) -> float:
+        """Seconds of silence recorded in place of sound that came too late: each is heard as a cut."""
+        ring = self.ring
+        try:
+            return float(ring.h[FILLED]) / self.relay.sr if ring is not None else 0.0
+        except Exception:  # noqa: BLE001 - closing
+            return 0.0
 
     def _collect(self) -> None:
         from . import priority
