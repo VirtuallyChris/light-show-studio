@@ -3,7 +3,6 @@ Spotify's devices; playing to it opens the window, and closing the window puts i
 login entries, a speaker or a light: the registry is stood in for, and the Mac and Linux entries go to a temporary home."""
 
 import asyncio
-import os
 import plistlib
 import sys
 import tempfile
@@ -130,7 +129,7 @@ class TestBackInTheBackground(unittest.TestCase):
         party = SimpleNamespace(player=SimpleNamespace(ready=True, track="t" if playing else None, paused=False),
                                 hush=lambda: None, engine=None, _stop=lambda: None, _hushed=True, auto_armed=True)
         s.party, s.bulbstudio, s.homeassistant = party, SimpleNamespace(quit=lambda: None), SimpleNamespace(release=lambda: None)
-        s.cast = SimpleNamespace(cast=None)
+        s.cast, s.space = SimpleNamespace(cast=None), SimpleNamespace(halt=lambda: None)
         with mock.patch("lightshow.studio.model_worker.kill_all"), mock.patch("builtins.print"):
             asyncio.run(s._rest("closed"))
         return party
@@ -146,7 +145,7 @@ class TestMusicPlayedToItInTheBackground(unittest.TestCase):
     def test_a_party_started_by_spotify_opens_the_window(self):
         from lightshow.studio.party_service import PartyService
         shown = []
-        svc = SimpleNamespace(_last=lambda: {}, _fetch_on=lambda: False, _start=lambda body: None, auto_error="x",
+        svc = SimpleNamespace(engine=None, _last=lambda: {}, _fetch_on=lambda: False, _start=lambda body: None, auto_error="x",
                               studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)), _connect_chosen_speaker=lambda body: None)
         PartyService._auto_start(svc)
         self.assertEqual((svc.auto_error, shown), ("", [1]))
@@ -156,7 +155,7 @@ class TestMusicPlayedToItInTheBackground(unittest.TestCase):
         cast = SimpleNamespace(cast=connected, name=connected or "", connects=[])
         cast.connect = lambda name: (cast.connects.append(name), setattr(cast, "cast", name), setattr(cast, "name", name))
         bodies = []
-        svc = SimpleNamespace(_last=lambda: dict(last), _fetch_on=lambda: False, _start=bodies.append, auto_error="",
+        svc = SimpleNamespace(engine=None, _last=lambda: dict(last), _fetch_on=lambda: False, _start=bodies.append, auto_error="",
                               load_config=lambda: {"party_cast_device": chosen},
                               studio=SimpleNamespace(cast=cast, show_window=lambda: None))
         svc._connect_chosen_speaker = lambda body: PartyService._connect_chosen_speaker(svc, body)
@@ -178,7 +177,7 @@ class TestMusicPlayedToItInTheBackground(unittest.TestCase):
 
         def fail(body):
             raise PermissionError("sign in to Spotify first")
-        svc = SimpleNamespace(_last=lambda: {}, _fetch_on=lambda: False, _start=fail, auto_error="",
+        svc = SimpleNamespace(engine=None, _last=lambda: {}, _fetch_on=lambda: False, _start=fail, auto_error="",
                               studio=SimpleNamespace(cast=SimpleNamespace(cast=None), show_window=lambda: shown.append(1)), _connect_chosen_speaker=lambda body: None)
         PartyService._auto_start(svc)
         self.assertEqual(shown, [])

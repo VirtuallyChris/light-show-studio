@@ -202,18 +202,18 @@
           <label class="sheet-check"><input type="checkbox" id="sheetOnly" ${t.only ? 'checked' : ''}> Just these two colors</label>` : ''}
           ${t.own ? '<button id="sheetBack">Back to tonight’s colors</button>' : ''}`}
           <h4>Vibe</h4>${choice('vibe', t.vibe, vibes)}<h4>Genre</h4>${choice('genre', t.genre, genres)}`;
-        const saveColors = () => party('colors', { track_id: id, primary: cur.a, secondary: cur.b, only: !!(($('#sheetOnly') || {}).checked) }).then(st => { ps = { ...st, relay: (ps || {}).relay }; renderParty(); });
+        const saveColors = () => party('colors', { track_id: id, primary: cur.a, secondary: cur.b, only: !!(($('#sheetOnly') || {}).checked) }).then(st => { if (!st || st.error) return; ps = { ...st, relay: (ps || {}).relay }; renderParty(); });
         for (const g of body.querySelectorAll('.sheet-colors')) for (const sw of g.querySelectorAll('[data-c]')) sw.onclick = () => {
           cur[g.dataset.k === 'Primary' ? 'b' : 'a'] = sw.dataset.c;
           for (const o of g.querySelectorAll('.on')) o.classList.remove('on');
           sw.classList.add('on'); saveColors();
         };
         const only = $('#sheetOnly'); if (only) only.onchange = saveColors;
-        const back = $('#sheetBack'); if (back) back.onclick = async () => { const st = await party('colors', { track_id: id }); ps = { ...st, relay: (ps || {}).relay }; renderParty(); draw(); };
+        const back = $('#sheetBack'); if (back) back.onclick = async () => { const st = await party('colors', { track_id: id }); if (!st || st.error) return; ps = { ...st, relay: (ps || {}).relay }; renderParty(); draw(); };
         for (const b of body.querySelectorAll('[data-group] button')) b.onclick = async () => {
           const group = b.closest('[data-group]').dataset.group, v = b.dataset.v;
           const st = group === 'theme' ? await party('colors', v === 'cover' ? { track_id: id, theme: false } : { track_id: id })
-            : group === 'vibe' ? await party('style', { track_id: id, style: v || null }) : await party('genre', { track_id: id, genre: v || null });
+            : group === 'vibe' ? await party('style', { track_id: id, style: v || null }) : await party('genre', { track_id: id, genre: v || null }); if (!st || st.error) return;
           ps = { ...st, relay: (ps || {}).relay }; renderParty(); draw();
         };
       };
@@ -223,7 +223,7 @@
 
   // colors for the whole night
   let colorSig = '';
-  const theme = body => party('theme', body).then(st => { ps = { ...st, relay: (ps || {}).relay }; colorSig = ''; renderColors(ps); }).catch(() => {});
+  const theme = body => party('theme', body).then(st => { if (!st || st.error) return; ps = { ...st, relay: (ps || {}).relay }; colorSig = ''; renderColors(ps); }).catch(() => {});
   function renderColors(st) {
     const pc = st.party_colors || {}, mode = pc.mode || st.color_mode, source = st.color_source || (st.theme_on === false ? 'album' : 'party'), on = source === 'party';
     const jc = (st.relay || {}).color_settings || {}, pairs = mode === 'mix' ? (pc.pairs || []) : [[pc.primary, pc.secondary]];
@@ -342,7 +342,7 @@
     const ramp = st.energy_ramp;
     $('#pvRamp').textContent = ramp ? 'Stop the build-up' : 'Build to 100% over an hour';
     $('#pvRamp').hidden = !ramp && v >= 100;
-    $('#pvRampNote').textContent = ramp && ramp.minutes ? `${Math.round(ramp.minutes)} min to go` : '';
+    $('#pvRampNote').textContent = ramp && ramp.left_s != null ? `${Math.ceil(ramp.left_s / 60)} min to go` : '';
   }
   $('#pvLevel').oninput = e => { levelDrag = true; $('#pvLevelVal').textContent = e.target.value + '%'; };
   $('#pvLevel').onchange = e => { party('energy', { level: +e.target.value / 100 }).finally(() => { setTimeout(() => { levelDrag = false; }, 800); }); };
@@ -388,9 +388,11 @@
       r.oninput = () => { room.querySelector('.pv-volval').textContent = r.value + '%'; };
       r.onchange = () => {   // the room is as loud as its loudest speaker, and the rest keep their mix
         volTouched = performance.now();
-        const top = Math.max(...mine.map(d => d.volume || 0)), v = +r.value / 100;
-        const levels = Object.fromEntries(mine.map(d => [d.name, top > 0 ? (d.volume || 0) * v / top : v]));
-        for (const d of mine) d.volume = levels[d.name];
+        const known = mine.filter(d => d.volume != null);   // (one not answering has no volume to set: taken for 0, it was silenced for good)
+        const top = Math.max(0, ...known.map(d => d.volume)), v = +r.value / 100;
+        const levels = Object.fromEntries(known.map(d => [d.name, top > 0 ? d.volume * v / top : v]));
+        for (const d of known) d.volume = levels[d.name];
+        if (!known.length) return;
         party('volume', { levels }).catch(() => {});
       };
     }
@@ -425,7 +427,7 @@
             </div>
             <div class="pv-swatches">${swatches(m.color)}</div></div>`).join('') + '<button id="stAddColorMoment">+ Add a moment</button>' +
           `<h4>Play a show</h4><p class="hint">The music dips and a show of yours plays, then it fades back into the party.</p>` +
-          show_moments.show_moments.map((c, i) => `<div class="st-mode" data-show_moment-row="${i}"><div class="st-mode-top"><input class="c-name" value="${esc(c.name)}" aria-label="Moment name"><button class="c-del">Delete</button></div>
+          show_moments.show_moments.map((c, i) => `<div class="st-mode" data-moment-row="${i}"><div class="st-mode-top"><input class="c-name" value="${esc(c.name)}" aria-label="Moment name"><button class="c-del">Delete</button></div>
             <p class="hint">${(c.shows || []).length > 1 ? 'One picked at random each time:' : 'Plays:'}</p><div class="st-shows">${show_moments.shows.filter(s => !s.name.startsWith('_')).map(s => `<label><input type="checkbox" value="${esc(s.name)}" ${(c.shows || []).includes(s.name) ? 'checked' : ''}> ${esc(St.niceName(s.name))}</label>`).join('') || '<span class="hint">Make a show in Shows first.</span>'}</div></div>`).join('') +
           '<button id="stAddShowMoment">+ Add a moment</button>';
         for (const r of el.querySelectorAll('[data-i]')) {
@@ -440,11 +442,12 @@
           q('.m-del').onclick = () => { if (confirm(`Delete ${m.name}?`)) { color_moments.splice(+r.dataset.i, 1); saveColorMoments(); } };
         }
         $('#stAddColorMoment').onclick = () => { color_moments.push({ name: 'New moment', music: 0.2, pause: false, fade: 5, color: '#ffaa5a', confirm: false }); saveColorMoments(); };
-        for (const r of el.querySelectorAll('[data-show_moment-row]')) {
-          const c = show_moments.show_moments[+r.dataset.showMomentRow];
-          r.querySelector('.c-name').onchange = e => { c.name = e.target.value.trim() || c.name; saveShowMoments(); };
-          for (const box of r.querySelectorAll('.st-shows input')) box.onchange = () => { c.shows = [...r.querySelectorAll('.st-shows input:checked')].map(x => x.value); c.show = c.shows[0] || ''; saveShowMoments(false); };
-          r.querySelector('.c-del').onclick = () => { if (confirm(`Delete ${c.name}?`)) { show_moments.show_moments.splice(+r.dataset.showMomentRow, 1); saveShowMoments(); } };
+        for (const r of el.querySelectorAll('[data-moment-row]')) {
+          const at = +r.dataset.momentRow, c = show_moments.show_moments[at];
+          r.querySelector('.c-name').onchange = e => { const c = show_moments.show_moments[at]; c.name = e.target.value.trim() || c.name; saveShowMoments(); };
+          for (const box of r.querySelectorAll('.st-shows input')) box.onchange = () => { const c = show_moments.show_moments[at];   // (as it is now: each save brings a new list)
+            c.shows = [...r.querySelectorAll('.st-shows input:checked')].map(x => x.value); c.show = c.shows[0] || ''; saveShowMoments(false); };
+          r.querySelector('.c-del').onclick = () => { if (confirm(`Delete ${c.name}?`)) { show_moments.show_moments.splice(at, 1); saveShowMoments(); } };
         }
         $('#stAddShowMoment').onclick = () => { show_moments.show_moments.push({ name: 'New moment', show: '', shows: [] }); saveShowMoments(); };
       };
@@ -508,13 +511,15 @@
   // ------------------------------------------------------------------ Home: the map, and what is in it
   let homeTab = 'lights';
   function showHome(tab) { homeTab = tab; showView('home'); }
+  let homeSeq = 0;
   async function renderHome() {
+    const seq = ++homeSeq;                                               // (a slow tab's answer must not land on the one opened since)
     for (const b of document.querySelectorAll('#homeTabs button')) b.classList.toggle('on', b.dataset.t === homeTab);
     const el = $('#homePane');
     for (const id of ['#lightList', '#roomsPop']) { const n = $(id); if (el.contains(n)) $('#parked').appendChild(n); }
     el.innerHTML = '';
     if (homeTab === 'lights') {
-      const hue = await get('/api/hue').catch(() => null);
+      const hue = await get('/api/hue').catch(() => null); if (seq !== homeSeq) return;
       el.innerHTML = `<div id="homeLights"></div><div id="homeHue"></div><p class="hint">Not seeing a Govee light? Turn on LAN Control for it in the Govee Home app.</p>`;
       $('#homeLights').appendChild($('#lightList')); St.renderLights();
       const bridges = (hue && hue.bridges) || [];
@@ -523,9 +528,11 @@
     } else if (homeTab === 'rooms') {
       el.appendChild($('#roomsPop')); $('#roomsPop').classList.add('in-home'); St.openRooms();
     } else {
-      const s = await get('/api/settings').catch(() => ({})), offs = s.cast_offsets || {};
+      const s = await get('/api/settings').catch(() => ({})); if (seq !== homeSeq) return;
+      const offs = s.cast_offsets || {};
       el.innerHTML = '<div id="homeCasts" class="hint">Looking for speakers…</div>';
-      const d = await get('/api/cast/devices').catch(() => []), list = Array.isArray(d) ? d : d.devices || [];
+      const d = await get('/api/cast/devices').catch(() => []); if (seq !== homeSeq) return;
+      const list = Array.isArray(d) ? d : d.devices || [];
       $('#homeCasts').outerHTML = list.length ? list.map(x => `<div class="home-hue"><span><b>${esc(x.name)}</b><span class="hint">${offs[x.name] != null ? `Plays ${offs[x.name]} ms late, measured` : 'Delay not measured yet'}</span></span></div>`).join('') : '<p class="hint">No Google Cast speakers found on your network.</p>';
       el.insertAdjacentHTML('beforeend', '<p class="hint">Put speakers in rooms on the Rooms tab. The sync check, in Settings › Fine tuning, measures each one’s delay.</p>');
     }
@@ -552,6 +559,13 @@
     for (const b of $('#storeGrid').querySelectorAll('[data-add]')) b.onclick = async () => { await post('/api/addons', { id: b.dataset.add, on: true }); storePick = b.dataset.add; renderAddons(); };
     renderStoreCard(list.find(a => a.id === storePick));
   }
+  /** The card drawn again after a save, unless another of its fields is being typed in by then (it lost what was typed):
+   *  then only its status line changes, once the field is left the rest follows. */
+  function afterSave() {
+    const el = $('#storeCard'), f = document.activeElement;
+    if (f && el.contains(f) && f.matches('input, select')) f.addEventListener('blur', () => setTimeout(() => { if (!el.contains(document.activeElement)) renderAddons(); }, 300), { once: true });
+    else renderAddons();
+  }
   async function renderStoreCard(a) {
     const el = $('#storeCard'); el.hidden = !a; if (!a) return;
     const head = `<div class="store-head">${tile(a.id)}<div><h2>${esc(STORE_NAMES[a.id] || a.name)}</h2><p class="hint">${a.on ? 'Added' : 'Not added yet'}</p></div></div>`;
@@ -565,7 +579,7 @@
         <label class="store-field">Password${bell.has_password ? ' (saved, type a new one to change it)' : ''}<input id="stBellPass" type="password" autocomplete="new-password"></label>
         <label class="store-field">When it rings, play<select id="stBellShowMoment">${(st.show_moments || []).map(c => `<option value="${esc(c.id)}" ${c.id === bell.show_moment ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>`;
       el.innerHTML = head + body + `<div class="store-actions">${remove}</div>`;
-      const save = async () => { const b = { on: true, host: $('#stBellHost').value.trim(), username: $('#stBellUser').value.trim(), show_moment: $('#stBellShowMoment').value }; const pw = $('#stBellPass').value; if (pw) b.password = pw; await post('/api/doorbell', b); renderAddons(); };
+      const save = async () => { const b = { on: true, host: $('#stBellHost').value.trim(), username: $('#stBellUser').value.trim(), show_moment: $('#stBellShowMoment').value }; const pw = $('#stBellPass').value; if (pw) b.password = pw; await post('/api/doorbell', b); afterSave(); };
       for (const id of ['stBellHost', 'stBellUser', 'stBellPass', 'stBellShowMoment']) $('#' + id).onchange = save;
     } else if (a.on && a.id === 'homeassistant') {
       const ha = await get('/api/homeassistant').catch(() => ({}));
@@ -573,7 +587,7 @@
         <label class="store-field">Home Assistant address<input id="stHaUrl" value="${esc(ha.url || '')}" placeholder="http://homeassistant.local:8123"></label>
         <label class="store-field">Webhook id<input id="stHaHook" value="${esc(ha.webhook_id || 'light_show_studio')}"></label>`;
       el.innerHTML = head + body + `<div class="store-actions"><button id="stHaTest">Send now</button>${remove}</div>`;
-      const save = test => post('/api/homeassistant', { url: $('#stHaUrl').value.trim(), webhook_id: $('#stHaHook').value.trim(), test }).then(renderAddons);
+      const save = test => post('/api/homeassistant', { url: $('#stHaUrl').value.trim(), webhook_id: $('#stHaHook').value.trim(), test }).then(afterSave);
       $('#stHaUrl').onchange = $('#stHaHook').onchange = () => save(false); $('#stHaTest').onclick = () => save(true);
     } else if (a.on && a.id === 'bulbstudio') {
       el.innerHTML = head + body + `<p class="hint">Its shows switch on and off on the Party screen. It opens in a window of its own to make them.</p><div class="store-actions"><button id="stBulbOpen" class="accent">Open Bulb Studio</button>${remove}</div>`;

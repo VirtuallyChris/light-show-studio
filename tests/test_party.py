@@ -871,7 +871,7 @@ class TestSpeakerPause(unittest.TestCase):
         e.room_capture_time = lambda: self.room
         e.say = lambda m: e.log.append(m)
         e.output = CastOutput(cast, lambda sid: "http://x")
-        e.output.stream = object()
+        e.output.stream = SimpleNamespace(paused_at=None, pause=lambda: None, resume=lambda: None)
         e.output.start_stream = lambda stream: self.calls.append("fresh stream")
         e.relay = SimpleNamespace(oldest_time=0.0, capture_time=60.0, open_stream=lambda t, pace=True: ("stream", t))
         return e, cast

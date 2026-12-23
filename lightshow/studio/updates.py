@@ -174,10 +174,13 @@ def windows_script(installer: str, exe: str, log: str, args=RELAUNCH) -> str:
                         f'start "" {q(exe)} {" ".join(args)}', ""])
 
 
+MAC_APP = "Light Show Studio.app"                  # its name in the disk image, whatever this copy was renamed to
+
+
 def mac_script(dmg: str, app: str, args=RELAUNCH) -> str:
     """Swaps in the .app from the disk image, putting the old one back if that fails, and opens the app either way."""
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"  # noqa: E731
-    name = os.path.basename(app)
+    name = MAC_APP
     return "\n".join(["#!/bin/sh", f"APP={q(app)}", f"DMG={q(dmg)}", 'MNT="$(mktemp -d)"', "sleep 2",
                       'if hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"; then',
                       f'  if ditto "$MNT/{name}" "$APP.new"; then',
@@ -206,8 +209,10 @@ def install(path: str, target: str, plat: str = sys.platform, relaunch=RELAUNCH)
         subprocess.Popen(["/bin/sh", script], env=clean_env(), cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     else:
-        os.chmod(path, 0o755)                     # (an AppImage can be replaced while it runs)
-        os.replace(path, target)
+        new = target + ".new"                     # (copied beside it first: the download can be on another disk, where a
+        shutil.copyfile(path, new)                # file can't be moved in one step. An AppImage can be replaced while it runs)
+        os.chmod(new, 0o755)
+        os.replace(new, target)
         subprocess.Popen([target, *relaunch], env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -416,7 +421,9 @@ class UpdateNotice:
         st = self.status()
         if body.get("restart") and st["available"] and st["can_install"] and self.live and self.quit_app:
             # the new copy waits for this port to come free, then updates itself as it opens
-            self.spawn([sys.executable, "studio", "--restarted", "--port", str(self.port)], env=clean_env(), stdin=subprocess.DEVNULL,
+            exe = (os.environ.get("APPIMAGE") if sys.platform.startswith("linux") else None) or sys.executable    # (what is inside
+            # an AppImage goes away with the app that opened it)
+            self.spawn([exe, "studio", "--restarted", "--port", str(self.port)], env=clean_env(), stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **({"start_new_session": True} if os.name != "nt" else {}))
             asyncio.get_running_loop().call_later(0.2, lambda: asyncio.ensure_future(self.quit_app("Restarting to update.")))
         return web.json_response(st)

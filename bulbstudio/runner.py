@@ -39,6 +39,8 @@ class ShowRunner:
     def __init__(self, show_id: str, show: dict, sound: Sound, speakers, bulb, url_for, cast_offset_s: float = 0.0,
                  start_at: float = 0.0, clock=time.monotonic, log=print, here: bool = False):
         self.id, self.show, self.sound = show_id, show, sound
+        # what it holds for as long as it runs, whatever is picked in the editor meanwhile (that takes a restart)
+        self.speaker_name, self.bulb_id = show.get("speaker", ""), (show.get("bulb") or {}).get("id")
         self.speakers, self.bulb, self.url_for = speakers, bulb, url_for
         self.cast_offset = float(cast_offset_s)
         self.start_at = float(start_at)
@@ -58,7 +60,7 @@ class ShowRunner:
 
     @property
     def speaker(self) -> str:
-        return "this PC" if self.here else self.show.get("speaker", "")
+        return "this PC" if self.here else self.speaker_name
 
     @property
     def light_lead(self) -> float:
@@ -183,6 +185,9 @@ class ShowRunner:
             st = self.cast.status()
             state = str(st.get("state") or "")
             now = self.clock()
+            held = self.cast.held_by() if played else ""
+            if held:                                   # (its own music reads as PLAYING: the bulb went on to somebody else's song)
+                raise SpeakerLost(f"{self.speaker} is playing {held}; the show waits for it")
             if state == "PLAYING":
                 idle_since, played = None, True
                 pos = float(st.get("position") or 0)

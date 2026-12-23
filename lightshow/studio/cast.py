@@ -30,6 +30,20 @@ CONTENT_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac
                  ".m4a": "audio/mp4", ".aiff": "audio/aiff", ".aif": "audio/aiff", ".opus": "audio/ogg"}
 
 
+_CONNECTING = threading.Lock()
+
+
+def _wait(c, timeout: float) -> None:
+    """Connects to a speaker, or waits for the connection being made. pychromecast starts it without a lock: two callers
+    at once (the volumes on the phone remote and a room being muted) ended its thread as it began, and that speaker could not be
+    reached again until the studio was restarted."""
+    with _CONNECTING:
+        sc = getattr(c, "socket_client", None)
+        if sc is not None and not sc.is_alive():
+            sc.start()
+    c.wait(timeout=timeout)
+
+
 class CastManager:
     def __init__(self, interface_ip: str | None):
         self.interface_ip = interface_ip
@@ -54,6 +68,7 @@ class CastManager:
         self._reports: list = []   # (when it came, its position minus that) of the last REPORTS_S, while playing
         self._playing_since = None # when the first of an unbroken run of them came
         self.on_release = None     # called when the studio lets go of the speakers (Rooms.unmute_all)
+        self.on_connect = None     # called when it takes them (Rooms.sync_speakers: rooms already off go quiet)
 
     # -- discovery -----------------------------------------------------------------
     def discover(self, timeout: float = 5.0) -> list[dict]:
@@ -107,6 +122,17 @@ class CastManager:
         sc = getattr(c, "socket_client", None)
         return c.status is not None and bool(getattr(sc, "is_connected", True))
 
+    def _live(self, c):
+        """This speaker, or its new object when the studio let this one go: a connection that ended cannot be started
+        again (connecting twice in a row to the same speaker failed until the next look at the network)."""
+        sc = getattr(c, "socket_client", None)
+        stop = getattr(sc, "stop", None)
+        if stop is None or not stop.is_set():
+            return c
+        self.discover()
+        name = c.cast_info.friendly_name
+        return next((x for x in self.casts if x.cast_info.friendly_name == name), c)
+
     def connect(self, name: str) -> dict:
         if not self.casts:
             self.discover()
@@ -114,7 +140,8 @@ class CastManager:
         if target is None:
             raise LookupError(f"no Cast device named {name!r}")
         self.disconnect()
-        target.wait(timeout=10)
+        target = self._live(target)
+        _wait(target, 10)
         if not self._answered(target):
             # A group lives on whichever of its speakers leads it, and that can change (a speaker
             # rejoining Wi-Fi); the address found earlier may be stale. Look again, once.
@@ -126,7 +153,7 @@ class CastManager:
             target = next((c for c in self.casts if c.cast_info.friendly_name.lower() == name.lower()), None)
             if target is None:
                 raise LookupError(f"{name} is not on the network right now (a speaker in it may be off or rejoining Wi-Fi)")
-            target.wait(timeout=10)
+            _wait(target, 10)
             if not self._answered(target):
                 try:
                     target.disconnect(timeout=2)
@@ -140,6 +167,8 @@ class CastManager:
         self._stop_poll.clear()
         self._poller = threading.Thread(target=self._poll, daemon=True)
         self._poller.start()
+        if callable(self.on_connect):
+            threading.Thread(target=self.on_connect, daemon=True).start()
         return self.status()
 
     def taken(self) -> bool:
@@ -327,7 +356,8 @@ class CastManager:
             self.discover()
         c = next((c for c in self.casts if c.cast_info.friendly_name == name), None)
         if c is not None and not self._answered(c):
-            c.wait(timeout=3)                            # a socket of its own; reading a volume plays nothing
+            c = self._live(c)
+            _wait(c, 3)                            # a socket of its own; reading a volume plays nothing
         return c
 
     def device_volumes(self) -> list[dict]:
@@ -340,7 +370,7 @@ class CastManager:
             vol = None
             try:
                 if not self._answered(c):
-                    c.wait(timeout=3)
+                    _wait(c, 3)
                 if c.status is not None:
                     vol = round(float(c.status.volume_level), 2)
             except Exception:  # noqa: BLE001 - a speaker that does not answer just shows no level

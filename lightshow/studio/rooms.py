@@ -14,6 +14,7 @@ quits unmutes them on the way out.
 
 from __future__ import annotations
 
+import itertools
 import re
 import threading
 import time
@@ -52,6 +53,8 @@ class Rooms:
         self.touch = touch                               # False on a test copy: never touches a speaker
         self.lock = threading.Lock()
         self.gen: dict[str, int] = {}                    # speaker -> the change it is on (a newer one ends an older)
+        self._numbers = itertools.count(1)               # each change its own number, never used again
+        self._out: dict[str, bool] = {}                  # speaker -> what was last asked of it: muted (True) or not
         self.errors: dict[str, str] = {}
         self._off_seen: dict[str, int] = {}              # keep_levels: looks in a row each speaker was off its kept level
         self._set_at: dict[str, float] = {}              # when each was last sent its level again
@@ -63,10 +66,40 @@ class Rooms:
     def list(self) -> list[dict]:
         return clean(self.load_config().get("rooms", []))
 
-    def replace(self, rooms) -> list[dict]:
+    @staticmethod
+    def merge(now: list[dict], was: list[dict], new: list[dict]) -> list[dict]:
+        """The rooms as a page sent them, but only what it changed (`was`: as it had them): a page left open for hours
+        put back every room switched, renamed or added elsewhere since."""
+        had, have, out = {r["id"]: r for r in was}, {r["id"]: r for r in now}, []
+        moved = {"lights": set(), "speakers": set()}           # what this page put in a room: out of any other
+        for r in new:
+            if r["id"] not in had:                             # added on the page
+                out.append(r)
+                for k in moved:
+                    moved[k] |= set(r[k])
+            elif r["id"] in have:                              # (else deleted elsewhere since: gone)
+                before, cur = had[r["id"]], dict(have[r["id"]])
+                for k in ("name", "on", "map"):
+                    if r.get(k) != before.get(k):
+                        cur.pop(k, None)
+                        if k in r:
+                            cur[k] = r[k]
+                for k in moved:
+                    put, taken = [x for x in r[k] if x not in before[k]], set(before[k]) - set(r[k])
+                    cur[k] = [x for x in cur[k] if x not in taken and x not in put] + put
+                    moved[k] |= set(put)
+                out.append({**cur, "_put": {k: [x for x in r[k] if x not in before[k]] for k in moved}})
+        out += [r for r in now if r["id"] not in had and all(r["id"] != o["id"] for o in out)]     # (added elsewhere)
+        for r in out:
+            put = r.pop("_put", None) or ({k: r[k] for k in moved} if r["id"] not in have else {k: [] for k in moved})
+            for k in moved:
+                r[k] = [x for x in r[k] if x not in moved[k] or x in put[k]]
+        return out
+
+    def replace(self, rooms, was=None) -> list[dict]:
         with self.lock:
             cfg = self.load_config()
-            cfg["rooms"] = clean(rooms)
+            cfg["rooms"] = clean(rooms if was is None else self.merge(clean(cfg.get("rooms", [])), clean(was), clean(rooms)))
             self.save_config(cfg)
             return cfg["rooms"]
 
@@ -128,7 +161,8 @@ class Rooms:
         if not self.touch or not self.casting():
             return []
         want = {s for r in self.list() if not r["on"] for s in r["speakers"]} | self.quiet
-        have = set(self.muted())
+        # (one still on its way to being muted is not kept yet: missed here, its room switched on again was left muted)
+        have = set(self.muted()) | {n for n, g in list(self.gen.items()) if g > 0}
         threads = []
         for name in sorted(want | have):
             g = self.gen.get(name, 0)                    # > 0 muting, < 0 unmuting, 0 resting
@@ -142,8 +176,9 @@ class Rooms:
         return threads
 
     def _start(self, name: str, out: bool) -> threading.Thread:
-        g = abs(self.gen.get(name, 0)) + 1
+        g = next(self._numbers)
         self.gen[name] = g if out else -g                # the sign says which way it is going
+        self._out[name] = out
         t = threading.Thread(target=self._switch, args=(name, out, g), daemon=True)
         t.start()
         return t
@@ -164,9 +199,14 @@ class Rooms:
                 level = saved if saved is not None else live
                 if level is None:
                     raise ConnectionError("not answering")
+                if not self._current(name, g):
+                    return                               # (called off while the speaker was being found)
                 self._store(name, level)                 # kept first: the phone remote shows it from now on
                 if self._current(name, g):
                     c.set_volume_muted(True)             # one change: one chime at most, its level untouched
+                if self._out.get(name) is False:         # called off meanwhile, too late to be seen above
+                    c.set_volume_muted(False)
+                    self._store(name, None)
             else:
                 if saved is None:
                     return
@@ -337,13 +377,19 @@ class Rooms:
             pass
         if not self.touch or self.cast is None:
             return
-        for name, level in self.muted().items():
-            self.gen[name] = abs(self.gen.get(name, 0)) + 1          # ends any change still on its way
+        muted = self.muted()
+        for name in sorted(set(muted) | {n for n, g in list(self.gen.items()) if g > 0}):
+            g = next(self._numbers)
+            self.gen[name], self._out[name] = -g, False   # ends any change still on its way
             try:
-                c = self.cast._device(name)
+                level = muted.get(name)
+                c = self.cast._device(name) if level is not None else None
                 if c is not None:
                     c.set_volume(level)
                     c.set_volume_muted(False)
                     self._store(name, None)
             except Exception:  # noqa: BLE001
                 pass
+            finally:                                      # at rest again: left as "on its way", no later party could mute it
+                if self._current(name, g):
+                    self.gen[name] = 0

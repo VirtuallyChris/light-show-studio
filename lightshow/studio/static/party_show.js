@@ -83,7 +83,7 @@
     a._swells = undefined;
   }
   function recolor() {
-    if (!J.live || !J.doc || J.doc.kind === 'custom' || J.doc.locked || J.custom) return;   // (a locked show, or one made yours, keeps its colors)
+    if (!J.live || !J.doc || J.doc.kind === 'custom' || J.doc.locked || J.custom || !St.partyEdit()) return;   // (a locked show, or one made yours, keeps its colors)
     // not while the song's show is still being loaded (a cover can arrive half way): the load uses it itself
     if (!St.P() || J.key !== J.doc.key) return;
     if (J.doc.light) { S.partyColors = colorsFor(J.doc.track); J.colorSig = colorSig(); buildLight(); return; }
@@ -104,6 +104,8 @@
       J.state = st;
       if (typeof st.party_energy === 'number' && st.party_energy !== S.partyEnergy) { S.partyEnergy = st.party_energy; S.forceSend = true; }
       for (const m of st.color_moments || []) St.setCover(m.id, m);                         // (the phone remote's color moments)
+      if (st.color_moments) for (const id of Object.keys(S.cover))                          // (one deleted while it was on kept the room in its color)
+        if (S.cover[id].on && !st.color_moments.some(m => m.id === id)) St.setCover(id, { ...S.cover[id], on: false, fade: 1, age: 0 });
       if (J.live && J.doc && J.doc.kind !== 'custom' && J.colorSig !== undefined && colorSig() !== J.colorSig) recolor();   // changed on the phone: at once
       if (st.running && !was && st.auto_started) toast('Music started on Light Show Studio: the party started by itself');
       await showMomentTick(st.show_moment);
@@ -361,6 +363,7 @@
 
   async function load(room) {
     let pre = J.pre && J.pre.key === room.key ? J.pre : null;
+    St.flushSave(); if (J.saveT) saveCustom();                      // (the song before: what waited to be saved goes now, while it is still here)
     J.glowIn = pre && pre.hex || null;                              // the glow this song's start takes over from
     let doc = pre ? await pre.doc.catch(() => null) : null;
     if (!doc || doc.kind !== room.kind) { pre = null; doc = await api('relay/analysis?key=' + encodeURIComponent(room.key)); }
@@ -368,7 +371,7 @@
     S.albumPalette = pre ? await pre.pal.catch(() => albumPalette(doc.track)) : await albumPalette(doc.track);
     S.partyColors = doc.kind === 'custom' ? null : colorsFor(doc.track); S.partyPairs = doc.kind === 'custom' ? null : pairsFor(doc.track);
     S.partyExtras = extrasFor(S.partyColors, doc.track); S.partyRainbow = rainbowOn(doc.track); S.noLimits = doc.kind !== 'custom' && wildOn(doc.track); J.colorSig = colorSig();
-    clearTimeout(J.saveT); J.auto = J.custom = J.secsByHand = false; J.savedAs = null;   // (see J.onEdit)
+    clearTimeout(J.saveT); J.saveT = null; J.auto = J.custom = J.secsByHand = false; J.savedAs = null;   // (see J.onEdit)
     if (doc.kind === 'custom' && doc.project) {
       const data = (pre && await pre.proj.catch(() => null)) || await (await fetch('/api/projects/' + encodeURIComponent(doc.project))).json();
       if (data.error) return toast(data.error, true);
@@ -408,7 +411,7 @@
    *  (review.py make_custom), played by the party from then on, and no longer rebuilt; undone back to the lights as
    *  built, it is the party's own again. Your own saved shows are never rebuilt. (app.js changed() calls this.) */
   J.onEdit = () => {
-    if (!J.live || !J.auto || !J.doc) return;
+    if (!J.live || !J.auto || !J.doc || !St.partyEdit()) return;
     const label = (J.doc.track && J.doc.track.name) || 'This song';
     const mine = St.clipSig() !== J.clips;
     if (mine !== J.custom) {
@@ -424,16 +427,16 @@
     J.clips = St.clipSig(); S.forceSend = true; St.draw();
   };
   async function saveCustom() {
-    clearTimeout(J.saveT);
-    const id = J.doc && J.doc.track && J.doc.track.id; if (!id) return;
+    clearTimeout(J.saveT); J.saveT = null;
+    const id = J.doc && J.doc.track && J.doc.track.id, doc = J.doc; if (!id || !St.partyEdit()) return;
     const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json());
     try {
       if (J.custom) {
         const d = await post('/api/review/custom', { track_id: id, project: { ...St.P(), handEdited: true } }); if (d.error) throw new Error(d.error);
-        J.savedAs = d.name;
+        if (J.doc === doc) J.savedAs = d.name;                      // (else the next song has begun)
       } else if (J.savedAs) {
         const d = await post('/api/review/uncustom', { track_id: id, name: J.savedAs }); if (d.error) throw new Error(d.error);
-        J.savedAs = null;
+        if (J.doc === doc) J.savedAs = null;
       }
     } catch (e) { toast('Your show was not saved: ' + e.message, true); }
   }
@@ -460,8 +463,9 @@
 
   /** A first listen has learned more: take the new grid and rebuild only what the room has not reached. */
   async function refresh(room, featuresOnly = false) {
+    if (!St.partyEdit()) return;                                    // (another song is open: the party's is loaded again when it is looked at)
     const doc = await api('relay/analysis?key=' + encodeURIComponent(room.key));
-    if (!doc.analysis || room.key !== J.key) return;
+    if (!doc.analysis || room.key !== J.key || !St.partyEdit()) return;
     const a = doc.analysis, p = St.P();
     S.analysis = J.analysis = a; J.lastFeat = performance.now(); applyGenre(J.doc && J.doc.track);
     if (doc.light) { J.version = doc.version; buildLight(); return; }   // the beat, a little further along

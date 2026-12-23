@@ -138,11 +138,12 @@ def browser_listing() -> str:
     """The running browser processes, as "pid<tab>command" lines ("" if they could not be listed)."""
     if sys.platform != "win32":
         return _processes()
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+    # (UTF-8 both ways: in the console's own code page, one page title Python could not read ended the player's watch)
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
           "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
     try:
-        return subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20,
-                              creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        return subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+                              creationflags=subprocess.CREATE_NO_WINDOW).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -280,6 +281,7 @@ class HiddenPlayer:
             self.thread.start()
 
     def _launch(self) -> None:
+        self.last_launch = time.monotonic()               # (first: with no output or no browser, it was tried again every second)
         close_leftovers()                                 # a player left behind by a studio that crashed
         exe = player_browser_exe()
         if exe is None:
@@ -288,7 +290,10 @@ class HiddenPlayer:
             return
         env = clean_env()
         if sys.platform == "win32":
-            self.undo_leftover_mute()
+            if self.muted:                                # the browser died and starts again: its output stays silent
+                audio_route.device_mute(self.muted, True)
+            else:
+                self.undo_leftover_mute()
             output = self.output_name()
             if not output or audio_route.device_id(output) is None:
                 self.error = self.no_output_note()
@@ -305,8 +310,9 @@ class HiddenPlayer:
                     self.error = "could not make an output for Spotify to play into"
                     return
                 env["PULSE_SINK"] = linux_audio.SINK
+        if self.stop_flag.is_set():
+            return
         os.makedirs(PROFILE, exist_ok=True)
-        self.last_launch = time.monotonic()
         self.routed_pid = None
         args = [exe, "--headless=new", f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required", "--disable-features=Translate,TranslateUI",
@@ -344,35 +350,46 @@ class HiddenPlayer:
     def _keep(self) -> None:
         """Start the player, route its sound as soon as it has any, and restart it if it dies."""
         while not self.stop_flag.is_set():
-            if not self.running and time.monotonic() - self.last_launch > 10.0:
-                self._launch()
-            if self.running and sys.platform.startswith("linux"):
-                self.routed_pid = self.proc.pid           # (it started on the hidden output: nothing to move)
-            elif self.running and sys.platform == "darwin":
-                pids = audio_pids()
-                if pids and pids[0] != self.routed_pid:
-                    self.routed_pid = pids[0] if self._mute(pids[0]) else None
-                elif not pids:
-                    self.routed_pid = None
-            elif self.running:
-                listing = browser_listing()
-                priority.raise_pids(parse_profile_pids(listing, PROFILE))      # (again each look: the browser sets its own)
-                pids = parse_audio_pids(listing, PROFILE)
-                new = [p for p in pids if p != self.routed_pid]
-                if new:
-                    output = self.output_name()
-                    if output and audio_route.route(new[0], output):
-                        self.routed_pid = new[0]
-                        self.error = ""
-                    else:
-                        self.error = f"Windows would not send Edge's sound to {output}"
-                elif not pids:
-                    self.routed_pid = None
+            try:
+                self._look()
+            except Exception as e:  # noqa: BLE001 - one bad look: the next is a second away (ended, nothing restarted the player)
+                self.error = f"{type(e).__name__}: {e}"
             self.stop_flag.wait(1.0 if self.routed_pid is None else 5.0)
+
+    def _look(self) -> None:
+        if not self.running and (not self.last_launch or time.monotonic() - self.last_launch > 10.0):
+            self._launch()
+        if self.stop_flag.is_set():
+            return
+        if self.running and sys.platform.startswith("linux"):
+            self.routed_pid = self.proc.pid               # (it started on the hidden output: nothing to move)
+        elif self.running and sys.platform == "darwin":
+            pids = audio_pids()
+            if pids and pids[0] != self.routed_pid:
+                self.routed_pid = pids[0] if self._mute(pids[0]) else None
+            elif not pids:
+                self.routed_pid = None
+        elif self.running:
+            listing = browser_listing()
+            priority.raise_pids(parse_profile_pids(listing, PROFILE))          # (again each look: the browser sets its own)
+            pids = parse_audio_pids(listing, PROFILE)
+            new = [p for p in pids if p != self.routed_pid]
+            if new and not self.stop_flag.is_set():
+                output = self.output_name()
+                if output and audio_route.route(new[0], output):
+                    self.routed_pid = new[0]
+                    self.error = ""
+                else:
+                    self.error = f"Windows would not send Edge's sound to {output}"
+            elif not pids:
+                self.routed_pid = None
 
     def stop(self) -> None:
         """Hand Edge's sound back to the default output, then close the player."""
         self.stop_flag.set()
+        t = self.thread                                   # (its look in progress could start the browser again, or mute
+        if t is not None and t is not threading.current_thread():              # the output, after this had put it back)
+            t.join(timeout=4.0)
         pid = self.routed_pid
         if pid is not None and self.running and sys.platform == "win32":
             audio_route.route(pid, None)                  # needs the player still playing its silent stream

@@ -89,14 +89,17 @@ class LanBulb(VirtualBulb):
     def end(self) -> None:
         st = self.before or {}
         c = st.get("color") or {}
-        if st.get("colorTemInKelvin"):
-            self.dev.white(st["colorTemInKelvin"])
-        elif c:
-            self.dev.color(c.get("r", 255), c.get("g", 255), c.get("b", 255))
-        if "brightness" in st:
-            self.dev.brightness(st["brightness"])
-        if st.get("onOff") == 0:
-            self.dev.turn(False)
+        for k in range(2):                                     # UDP: say it twice (one lost packet left the bulb in the show's color)
+            if k:
+                time.sleep(0.15)
+            if st.get("colorTemInKelvin"):
+                self.dev.white(st["colorTemInKelvin"])
+            elif c:
+                self.dev.color(c.get("r", 255), c.get("g", 255), c.get("b", 255))
+            if "brightness" in st:
+                self.dev.brightness(st["brightness"])
+            if st.get("onOff") == 0:
+                self.dev.turn(False)
 
 
 class CloudUsage:
@@ -313,11 +316,14 @@ class CloudBulb(VirtualBulb):
                 self.sent += 1
             except CloudError as e:
                 self.error = str(e)
-                if self.client.usage is not None and self.client.usage.exhausted:
-                    with self.cv:
-                        self.stopping = True
-                    return
-                time.sleep(1.0)
+                # the day's commands are used up: nothing is sent until the next day (the bulb used to stay dead for good)
+                with self.cv:
+                    while not self.stopping and self._used_up():
+                        self.cv.wait(30.0)
+                    self.cv.wait_for(lambda: self.stopping, timeout=1.0)
+
+    def _used_up(self) -> bool:
+        return self.client.usage is not None and self.client.usage.snapshot()["exhausted"]
 
     def end(self) -> None:
         with self.cv:
@@ -325,7 +331,7 @@ class CloudBulb(VirtualBulb):
             self.cv.notify()
         if self.thread is not None:
             self.thread.join(timeout=3)
-        if (self.client.usage is not None and self.client.usage.exhausted) or self.before.get("online") is False:
+        if self._used_up() or self.before.get("online") is False:
             return                                         # (nothing to put back on a bulb that can't hear it)
         b = self.before
 

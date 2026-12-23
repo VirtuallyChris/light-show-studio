@@ -175,7 +175,10 @@ def analyze_audio(y, sr: int = SR, stereo=None, path: str | None = None, cache_d
     builtin_sections, builtin_drops = sections, drops
     structure_source, structure_error, segs = "loudness", "SongFormer was not asked", None
     if use_model and path:
-        segs, structure_error = pending["segs"].result()
+        try:
+            segs, structure_error = pending["segs"].result()
+        except Exception as e:  # noqa: BLE001 - the loudness detector's sections, then
+            structure_error = f"SongFormer failed: {type(e).__name__}: {e}"
     elif segment_fn is not None:
         try:
             segs = pending["segs"].result()
@@ -2312,8 +2315,12 @@ def analyze_cached(path: str, cache_dir: str, save: bool = True) -> dict:
     cache = os.path.join(cache_dir, key)
     data = None
     if os.path.exists(cache):
-        with open(cache, encoding="utf-8") as fh:
-            data = json.load(fh)
+        try:
+            with open(cache, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except ValueError:                                 # cut off as it was written: heard again (its show would not open)
+            data = None
+    if data is not None:
         # an analysis saved while SongFormer could not run is not kept for ever: try again (not a sound effect too
         # short for it: those were analysed again at every start, the doorbell's howl and laugh)
         from . import structure_model
@@ -2331,8 +2338,8 @@ def analyze_cached(path: str, cache_dir: str, save: bool = True) -> dict:
         print(f"[genre] skipped: {type(e).__name__}: {e}")
         changed = False
     if save and (changed or not os.path.exists(cache)):
-        with open(cache, "w", encoding="utf-8") as fh:
-            json.dump(data, fh)
+        from .party import _save_json
+        _save_json(cache, data)
     from .genre import restyle                             # (decided by the newest rule, on what was heard)
     data["genre"] = restyle(data.get("genre"), float((data.get("mood") or {}).get("drive", 0.6)))
     settle_sections(data)                                  # (a saved analysis too: drops where the drums and the hook are)

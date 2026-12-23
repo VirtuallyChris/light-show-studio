@@ -8,6 +8,7 @@ over the LAN real-time protocol.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
@@ -57,27 +58,65 @@ def keep_config_in_memory() -> None:
         _CONFIG_SCRATCH = json.dumps(load_config())
 
 
+class Config(dict):
+    """config.json as it was read, and what it held then (was), so that save_config writes only what was changed."""
+
+    was: str = "{}"
+
+
+def _config(cfg: dict) -> Config:
+    c = Config(cfg)
+    c.was = json.dumps(cfg)
+    return c
+
+
+def _merge_changes(now: dict, was: dict, new: dict) -> dict:
+    """`now` with whatever changed from `was` to `new` (in nested settings too, name by name)."""
+    out = dict(now)
+    for k in {**was, **new}:
+        if k in new and k in was and new[k] == was[k]:
+            continue
+        if k not in new:
+            out.pop(k, None)
+        elif isinstance(new[k], dict) and isinstance(was.get(k), dict) and isinstance(out.get(k), dict):
+            out[k] = _merge_changes(out[k], was[k], new[k])
+        else:
+            out[k] = new[k]
+    return out
+
+
 def load_config() -> dict:
     global _CONFIG_GOOD
     with _CONFIG_LOCK:
         if _CONFIG_SCRATCH is not None:
-            return json.loads(_CONFIG_SCRATCH)
-        try:
-            with open(CONFIG_PATH, encoding="utf-8") as fh:
-                text = fh.read()
-            cfg = config_names.upgrade(json.loads(text))
-            _CONFIG_GOOD = text
-            return cfg
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError):
-            return json.loads(_CONFIG_GOOD) if _CONFIG_GOOD else {}
+            return _config(json.loads(_CONFIG_SCRATCH))
+        for attempt in range(5):
+            try:
+                with open(CONFIG_PATH, encoding="utf-8") as fh:
+                    text = fh.read()
+                cfg = config_names.upgrade(json.loads(text))
+                _CONFIG_GOOD = text
+                return _config(cfg)
+            except FileNotFoundError:
+                return _config({})
+            except PermissionError:                    # (a virus scan or a backup holding it: a moment)
+                if attempt < 4:
+                    time.sleep(0.05)
+            except (OSError, ValueError):
+                break
+        return _config(json.loads(_CONFIG_GOOD) if _CONFIG_GOOD else {})
 
 
 def save_config(cfg: dict) -> None:
     global _CONFIG_GOOD, _CONFIG_SCRATCH
-    text = json.dumps(cfg, indent=2)
     with _CONFIG_LOCK:
+        # Another thread may have saved between this one's read and now: only what this one changed is written over
+        # what is there (a speaker's saved mute, or Spotify's new sign-in, was lost to whichever saved last)
+        if isinstance(cfg, Config):
+            merged = _merge_changes(load_config(), json.loads(cfg.was), cfg)
+            cfg.was = json.dumps(cfg)
+            cfg = merged
+        text = json.dumps(cfg, indent=2)
         if _CONFIG_SCRATCH is not None:
             _CONFIG_SCRATCH = text
             return
@@ -96,8 +135,10 @@ def save_config(cfg: dict) -> None:
 
 
 def safe_name(name: str) -> str:
-    name = re.sub(r"[^\w\- .()]+", "_", name).strip(" .")
-    return name[:80] or "untitled"
+    # (never an underscore first: those folders are the studio's own, _party holds every learned song, and a show
+    # called "*NSYNC - ..." was saved as one, so it never appeared in the list)
+    name = re.sub(r"[^\w\- .()]+", "_", name).strip(" .").lstrip("_ .")
+    return name[:80].rstrip(" .") or "untitled"
 
 
 def _songs_in(pdir: str) -> list[str]:
@@ -117,6 +158,52 @@ def _segments_of(d, seg: dict) -> int:
 
 def _name_of(d, names: dict) -> str:
     return names.get(d.mac) or names.get(d.device_id) or names.get(d.ip) or getattr(d, "name", "")
+
+
+def _write_json(path: str, doc) -> None:
+    """Whole, then swapped in: a studio closed mid-write left half a file, and a show that would not open."""
+    tmp = f"{path}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
+
+
+HOME_NAMES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost")
+
+
+def from_our_pages(request) -> bool:
+    """Is this request from the studio's own pages (or from no page: a speaker, Home Assistant), and not from another
+    website open in a browser at home? Such a site can send requests here (it cannot read the answers), and used to
+    be able to stop the party, sign out of Spotify or drive the lights. A browser always says which site a change
+    or a live connection comes from (Origin); and a site that points its own name at this computer gives itself
+    away by that name (config.json allowed_hosts: names of your own, behind a proxy)."""
+    host = (request.headers.get("Host") or "").strip().lower()
+    name = host.rsplit(":", 1)[0].strip("[]") if not host.endswith("]") else host.strip("[]")
+    origin = request.headers.get("Origin")
+    if origin is not None and origin.lower().partition("://")[2] != host:
+        return False
+    if not name or "." not in name or name.endswith(HOME_NAMES):
+        return True                                   # localhost, [::1], a computer's own name
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return name in [str(h).lower() for h in load_config().get("allowed_hosts") or []]
+
+
+@web.middleware
+async def our_pages_only(request, handler):
+    # (looking at a page or a file changes nothing: only changes, live connections and the Spotify token are asked about)
+    if (request.method not in ("GET", "HEAD") or request.path.startswith("/ws") or request.path == "/api/spotify/token") and not from_our_pages(request):
+        raise web.HTTPForbidden(text="This came from another website.")
+    return await handler(request)
 
 
 @web.middleware
@@ -573,6 +660,7 @@ class Studio:
         self._pcm: dict = {}                             # (song file, date) -> a moment's song decoded (_moment_pcm)
         self.known: list[govee_lan.GoveeDevice] = []    # (and hue.HueDevice: the same methods)
         self.hue = hue.HueManager(load_config, save_config)
+        self.light_drivers: set = set()                  # the pages playing the lights: once none is left, they go back
         self.scan_lock = asyncio.Lock()                  # one scan at a time: they all listen on the same UDP port
         self.output = LightOutput(enabled=lights)
         # The frame rate follows the Wi-Fi: pings while a show plays, between 15 and 60 frames a second
@@ -596,6 +684,7 @@ class Studio:
         self.requested: list[str] = []                   # the lights ticked in the studio (by address)
         self.rooms = Rooms(load_config, save_config, self.cast, touch=lights)   # a test copy never touches a speaker
         self.cast.on_release = self.rooms.unmute_all             # casting stops: the speakers it muted play again
+        self.cast.on_connect = self.rooms.sync_speakers          # casting starts: rooms already off go quiet
         # Bulb Studio's shows, switched on and off from the Party screen and the phone; a test copy talks to the test Bulb Studio only
         # (port 8798) and never starts one
         from .bulbstudio import BulbStudio
@@ -606,7 +695,7 @@ class Studio:
         # the Reolink doorbell rings a moment; a test copy (no lights) never connects to it
         self.doorbell = Doorbell(load_config, save_config, on_ring=lambda cid: self.show_moments.run(cid))
         self.doorbell_live = lights
-        self.app = web.Application(client_max_size=512 * 1024 * 1024, middlewares=[no_cache])
+        self.app = web.Application(client_max_size=512 * 1024 * 1024, middlewares=[our_pages_only, no_cache])
         if lights:                                               # (a test copy leaves your data where it is)
             move_data(os.path.join(SHOWS_DIR, "_jam"), os.path.join(SHOWS_DIR, "_party"))
         self.party = PartyService(self, SHOWS_DIR, load_config, save_config, govee_lan.local_ip)
@@ -722,6 +811,10 @@ class Studio:
                 await asyncio.get_running_loop().run_in_executor(None, fn)
             except Exception:  # noqa: BLE001
                 pass
+        await step(self.party._stop)                      # (Ctrl+C with a page open: its handler, which hands the lights
+        await step(self.output.stop)                      # back, is cut short)
+        if self.cast.cast is not None:
+            await step(self.cast.disconnect)
         await step(self.party.close_player)
         await step(self.rooms.unmute_all)
         await step(self.bulbstudio.quit)                  # Bulb Studio closes with the studio
@@ -729,7 +822,7 @@ class Studio:
             await self.doorbell.close()
         except Exception:  # noqa: BLE001
             pass
-        await step(self.homeassistant.release)            # Home Assistant has the lights back at once
+        await step(self.homeassistant.close)              # Home Assistant has the lights back at once
 
     # -- rooms ---------------------------------------------------------------------------
     async def _rooms_at_start(self, app):
@@ -944,7 +1037,8 @@ class Studio:
     async def rooms_set(self, request):
         """Replace the rooms (names, lights, speakers, on or off), from the studio or the phone remote."""
         _lan_only(request)
-        self.rooms.replace((await request.json()).get("rooms", []))
+        body = await request.json()
+        self.rooms.replace(body.get("rooms", []), body.get("was"))
         await self.apply_rooms()
         return web.json_response(self._rooms_doc(request.query.get("devices") == "1"))
 
@@ -1052,7 +1146,7 @@ class Studio:
         def shut():
             p = self.party.player                         # music playing to it now: paused below, and that re-arms it
             playing = bool(p.ready and p.track is not None and not p.paused)
-            for fn in (self.bulbstudio.quit, self.homeassistant.release, self.party.hush):
+            for fn in (self.party.hush, self.space.halt, self.bulbstudio.quit, self.homeassistant.release):
                 try:
                     fn()
                 except Exception:  # noqa: BLE001
@@ -1078,7 +1172,7 @@ class Studio:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, shut), timeout=10)
+            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, shut), timeout=20)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1088,47 +1182,43 @@ class Studio:
         print(why)
         loop = asyncio.get_running_loop()
 
-        def shut():
+        # Each part at the same time as the others: one after another they shared 6 seconds, and the last (the speakers
+        # a room had muted, the player's sound) were never reached when an earlier one was slow
+        self.party.closing = True
+
+        def music():                                      # the music first: held at once, then the speakers stopped
+            self.party.hush()                               # (a Cast speaker would play out what it had buffered)
+            if self.party.engine is not None:
+                self.party.engine.stop()
+            self.party._stop()
+
+        def speakers():
+            self.rooms.unmute_all()                       # (here, not on a thread of the cast's own: the studio is gone by then)
+            if self.cast.cast is not None:
+                self.cast.disconnect()                    # stops the speaker's playback, then lets go of it
+
+        def models():                                     # the models and the learn-ahead process, at once
             from . import model_setup
+            from .model_worker import kill_all
             if model_setup.INSTALLER.state == "running":  # an install stops with the app (it starts over next time)
                 model_setup.INSTALLER.cancel()
-            try:                                          # Bulb Studio goes too: it stops its shows and puts its bulbs back
-                self.bulbstudio.quit()
-            except Exception:  # noqa: BLE001
-                pass
-            try:                                          # Home Assistant has the lights back
-                self.homeassistant.release()
-            except Exception:  # noqa: BLE001
-                pass
-            try:                                          # the music first: held at once, then the speakers stopped
-                self.party.hush()                           # (a Cast speaker would play out what it had buffered)
-                if self.party.engine is not None:
-                    self.party.engine.stop()
-                self.party._stop()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.output.stop()                        # the lights go back to how they were
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                if self.cast.cast is not None:
-                    self.cast.disconnect()                # stops the speaker's playback, then lets go of it
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.party.close_player()
-            except Exception:  # noqa: BLE001
-                pass
-            try:                                          # the models and the learn-ahead process, at once
-                from .model_worker import kill_all
-                kill_all()
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            await asyncio.wait_for(loop.run_in_executor(None, shut), timeout=6)
-        except Exception:  # noqa: BLE001
-            pass
+            kill_all()
+
+        def each(*fns):
+            for fn in fns:
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001 - the rest still goes
+                    print(f"closing: {getattr(fn, '__name__', fn)}: {type(e).__name__}: {e}")
+        # (the lights go back to how they were; Bulb Studio stops its shows and puts its bulbs back)
+        parts = [threading.Thread(target=each, args=fns, daemon=True) for fns in (
+            (music, speakers, self.party.close_player), (self.space.halt, self.output.stop), (self.homeassistant.close,), (self.bulbstudio.quit,), (models,))]
+        for t in parts:
+            t.start()
+        until = time.monotonic() + 12.0
+        while any(t.is_alive() for t in parts) and time.monotonic() < until:
+            await asyncio.sleep(0.05)
+        each(models)                                      # (again: a party that was just starting asked for them)
         from . import tray
         tray.stop(getattr(self, "_tray", None))           # (or it lingers in the notification area until hovered)
         journal.closed(self.port)
@@ -1141,6 +1231,8 @@ class Studio:
             return web.json_response({"ok": True})
 
         loop = asyncio.get_running_loop()
+        if len(self.studio_sockets) > 1:                  # another studio window is open: the music plays on
+            return web.json_response({"ok": True})
         # the music stops the moment the window goes, not after the wait below (or the shutting down)
         hushed = loop.run_in_executor(None, self.party.hush)
 
@@ -1359,11 +1451,26 @@ class Studio:
         pdir = self._project_dir(name)
         ext = os.path.splitext(src_path)[1].lower()
         dest = os.path.join(pdir, "song" + ext)
-        if copy and os.path.abspath(src_path) != os.path.abspath(dest):
-            shutil.copyfile(src_path, dest)
         loop = asyncio.get_running_loop()
+        if copy and os.path.abspath(src_path) != os.path.abspath(dest):
+            tmp = os.path.join(pdir, "incoming" + ext)
+            await loop.run_in_executor(None, shutil.copyfile, src_path, tmp)
+            self._new_song(tmp, dest)
         analysis = await loop.run_in_executor(None, analyze_cached, dest, os.path.join(pdir, "cache"))
         return {"project": safe_name(name), "audio_url": f"/api/audio/{safe_name(name)}", "analysis": analysis}
+
+    @staticmethod
+    def _new_song(tmp: str, dest: str) -> None:
+        """A show's song, whole, in place of the one it had. One of another type (song.mp3 beside song.flac) goes: the
+        first of the two was played, whichever had been analysed."""
+        os.replace(tmp, dest)
+        pdir = os.path.dirname(dest)
+        for f in _songs_in(pdir):
+            if f != os.path.basename(dest):
+                try:
+                    os.remove(os.path.join(pdir, f))
+                except OSError:
+                    pass
 
     async def upload_song(self, request):
         reader = await request.multipart()
@@ -1375,12 +1482,14 @@ class Studio:
         name = os.path.splitext(filename)[0]
         pdir = self._project_dir(name)
         dest = os.path.join(pdir, "song" + ext)
-        with open(dest, "wb") as fh:
+        tmp = os.path.join(pdir, "incoming" + ext)
+        with open(tmp, "wb") as fh:
             while True:
                 chunk = await field.read_chunk(1 << 20)
                 if not chunk:
                     break
                 fh.write(chunk)
+        self._new_song(tmp, dest)
         try:
             return await webjson.response(await self._analyse_into(name, dest, copy=False))
         except Exception as e:  # noqa: BLE001
@@ -1406,7 +1515,8 @@ class Studio:
         a speaker seeking inside a variable bitrate file lands in the wrong place
         and every start position then drifts by a different amount.
         """
-        pdir = os.path.join(SHOWS_DIR, safe_name(request.match_info["project"]))
+        name = request.match_info["project"]
+        pdir = os.path.join(SHOWS_DIR, name if name == "_calibration" else safe_name(name))    # (calibrate.py's own clicks)
         for fn in _songs_in(pdir):
             path = os.path.join(pdir, fn)
             try:
@@ -1486,8 +1596,7 @@ class Studio:
         path = os.path.join(pdir, "project.json")
         if request.query.get("backup") == "1" and os.path.exists(path):
             shutil.copy2(path, os.path.join(pdir, "project.before-rebuild.json"))
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(body, fh)
+        _write_json(path, body)
         return web.json_response({"ok": True, "name": name})
 
     async def delete_project(self, request):
@@ -1591,9 +1700,15 @@ class Studio:
         self._resting = False
         self.studio_sockets.add(ws)
         loop = asyncio.get_running_loop()
+
+        async def tell(msg: dict) -> None:
+            try:
+                await ws.send_json(msg)
+            except (ConnectionError, RuntimeError):         # closed as it was being answered: the loop below ends
+                pass
         try:
             if self.room_watchers:
-                await ws.send_json({"type": "roomview_watchers", "n": len(self.room_watchers)})
+                await tell({"type": "roomview_watchers", "n": len(self.room_watchers)})
             async for msg in ws:
                 if msg.type != web.WSMsgType.TEXT:
                     continue
@@ -1608,31 +1723,40 @@ class Studio:
                     dropped, added = self.output.select([ip for ip in self.requested if ip not in off], self.known)
                     for ip in [ip for ip in list(self.output.leaving) if ip not in self.requested]:
                         dropped.append(self.output.leaving.pop(ip)["dev"])     # unticked mid-fade: back at once
-                    await ws.send_json({"type": "selected", "ips": [d.ip for d in self.output.devices]})
+                    await tell({"type": "selected", "ips": [d.ip for d in self.output.devices]})
                     if dropped or added:
                         async with self.scan_lock:          # asking lights how they are shares the scan's port
                             await loop.run_in_executor(None, self.output.reselect, dropped, added)
                 elif kind == "start":
+                    self.light_drivers.add(ws)
                     async with self.scan_lock:
+                        await loop.run_in_executor(None, self.space.halt)    # (the map's test lights, if any are on)
                         await loop.run_in_executor(None, self.output.start)
-                    await ws.send_json({"type": "started"})
+                    await tell({"type": "started"})
                 elif kind == "full_brightness":                 # between songs (the party page, on a new song)
                     await loop.run_in_executor(None, self.output.full_brightness)
                 elif kind == "stop":
+                    self.light_drivers.clear()
                     async with self.scan_lock:
                         await loop.run_in_executor(None, self.output.stop, bool(data.get("off")))
-                    await ws.send_json({"type": "stopped"})
+                    await tell({"type": "stopped"})
                 elif kind == "frame":
                     self.output.frame(data.get("frames", []), data.get("ips"))
                 elif kind == "roomview":
                     self._room_out(msg.data)
         finally:
             self.studio_sockets.discard(ws)
+            drove = ws in self.light_drivers
+            self.light_drivers.discard(ws)
             self.ws_clients -= 1
             self.last_client = time.monotonic()
-        if self.output.active:                          # (off the event loop: restoring the lights takes 3-4 s, and a
-            async with self.scan_lock:                  # page reloaded mid-party froze everything, the speakers' stream too)
-                await loop.run_in_executor(None, self.output.stop)
+            # The lights go back once no page drives them any more: here, whatever ended the page (an answer to a page
+            # that had just closed raised, and the lights stayed in the show's hands), and not while another window
+            # still plays them (closing one of two left the other's lights dead)
+            if self.output.active and not self.light_drivers and (drove or not self.studio_sockets):
+                async with self.scan_lock:              # (off the event loop: restoring the lights takes 3-4 s, and a
+                    if not self.light_drivers:          # page reloaded mid-party froze everything, the speakers' stream too)
+                        await loop.run_in_executor(None, self.output.stop)
         return ws
 
     # -- the room view on the phone remote -------------------------------------------------

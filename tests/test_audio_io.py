@@ -94,6 +94,7 @@ class TestProcessCapture(unittest.TestCase):
             time.sleep(0.3)
             second, t2 = relay.capture_time, time.monotonic()
             x = relay.frames(0.0, relay.capture_time)[:, 0].astype(np.int64)
+            x = x[int(np.argmax(x > 0)):]                # (the moment of silence before its first sound)
             steps = np.diff(x)
             broken = int(np.sum((steps != 1) & (steps != -29999)))      # the ramp wraps at 30000
             self.assertEqual(broken, 0, f"{broken} breaks in the recording")

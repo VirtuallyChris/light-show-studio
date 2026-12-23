@@ -43,8 +43,11 @@ def run_model(audio_path: str, cache_dir: str | None = None) -> tuple[list[dict]
         st = os.stat(audio_path)
         cache = os.path.join(cache_dir, f"{os.path.basename(audio_path)}.{st.st_size}.{int(st.st_mtime)}{CACHE_SUFFIX}")
         if os.path.exists(cache):
-            with open(cache, encoding="utf-8") as fh:
-                segs = json.load(fh).get("segments")
+            try:
+                with open(cache, encoding="utf-8") as fh:
+                    segs = json.load(fh).get("segments")
+            except (OSError, ValueError):                # cut off as it was written: asked again
+                segs = None
             if segs:
                 return segs, ""
     if not available():
@@ -53,8 +56,8 @@ def run_model(audio_path: str, cache_dir: str | None = None) -> tuple[list[dict]
     if not segs:
         return None, f"SongFormer failed: {WORKER.last_error or 'no answer'}"
     if cache:
-        with open(cache, "w", encoding="utf-8") as fh:
-            json.dump({"segments": segs}, fh)
+        from .party import _save_json
+        _save_json(cache, {"segments": segs})
     return segs, ""
 
 

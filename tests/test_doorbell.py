@@ -116,11 +116,16 @@ class TestDoorbell(unittest.TestCase):
         self.assertEqual(self.hosts, [])
 
     def test_the_password_never_reaches_a_page_and_an_empty_one_keeps_the_saved(self):
-        pub = self.bell.save({"host": "192.168.1.51", "password": ""})
+        pub = self.bell.save({"host": self.st.cfg["doorbell"]["host"], "password": ""})
         self.assertNotIn("password", pub)
         self.assertTrue(pub["has_password"])
         self.assertEqual(self.st.cfg["doorbell"]["password"], "secret")
         self.assertNotIn("secret", str(self.bell.status()))
+
+    def test_the_saved_password_is_never_sent_to_another_address(self):
+        pub = self.bell.save({"host": "192.168.1.51", "password": ""})
+        self.assertFalse(pub["has_password"])
+        self.assertTrue(self.bell.save({"host": "192.168.1.52", "password": "new"})["has_password"])
 
     def test_it_tries_again_after_a_failure(self):
         calls = []

@@ -237,6 +237,10 @@ class Space:
         self.segments_of = segments_of                   # ip -> how many segments that light has
         self.driver = Driver(make_output, show_running)
 
+    def halt(self) -> None:
+        """The map's test lights, if any are on, handed back: a show is starting, or the studio is closing."""
+        self.driver.stop()
+
     def _device(self, key: str):
         return next((d for d in self.known() if key in (d.mac, d.device_id, d.ip)), None)
 

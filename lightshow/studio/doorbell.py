@@ -56,6 +56,11 @@ class Doorbell:
         """Change the settings (an empty or missing password keeps the one saved) and connect again."""
         cfg = self.load_config()
         d = dict(cfg.get("doorbell") or {})
+        # Another address: the saved password is not sent there. It is typed in again (anything on the network can
+        # change these settings, and could have had the camera's password sent to itself)
+        host = str(body.get("host") or "").strip()[:120]
+        if "host" in body and d.get("password") and host and d.get("host") and host != d["host"] and not body.get("password"):
+            d.pop("password")
         for k in ("host", "username", "show_moment"):
             if k in body:
                 d[k] = str(body[k] or "").strip()[:120]

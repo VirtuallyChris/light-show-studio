@@ -27,6 +27,7 @@ from .spotify import PlayerAwareSpotify, PlayerState, SpotifyClient
 
 # the start settings remembered for next time (and for a party that starts itself)
 LAST_KEYS = ("device", "speakers", "pc_device", "target_delay", "crossfade", "skip_jumps", "source")
+_TURN = threading.RLock()                            # one party start or stop at a time
 DEFAULT_OPENER = ""                                   # a party opens with this saved show (config.json party_opener), if it is there
 
 
@@ -208,7 +209,21 @@ class PartyService:
         from . import fetch_ahead
         return bool(self.load_config().get("party_fetch", True)) and fetch_ahead.available()
 
+    closing = False                                       # the studio is quitting: no party starts any more
+
     def _start(self, body: dict) -> dict:
+        # One at a time, and never during a stop: of two starts at once (Spotify's play, and the Start button) one was
+        # left playing with nothing able to stop it; and a stop during a start was followed by the party all the same
+        with _TURN:
+            if self.closing:
+                raise RuntimeError("the studio is closing")
+            try:
+                return self._start_party(body)
+            except Exception:
+                self._stop()                                 # (what had begun already: the recorder, say)
+                raise
+
+    def _start_party(self, body: dict) -> dict:
         self._stop()
         demo = bool(body.get("demo"))
         ahead = not demo and not body.get("playlist_learning") and self._fetch_on()
@@ -429,6 +444,8 @@ class PartyService:
                 return
             new = self._output_for(want)
             with e.lock:
+                if getattr(e, "ended", False):               # (stopped meanwhile)
+                    return
                 rc = e.room_capture_time()
                 old = e.output
                 old.stop()
@@ -563,6 +580,10 @@ class PartyService:
                 pass
 
     def _stop(self) -> None:
+        with _TURN:
+            self._stop_party()
+
+    def _stop_party(self) -> None:
         self.fetch.forget()                                  # what is under way finishes; nothing new starts
         if self.runner:
             self.runner.stop()
@@ -681,7 +702,12 @@ class PartyService:
         return await self._run(self.playlist_learning.stop)
 
     async def stop(self, request):
-        return await self._run(lambda: (self._stop(), self._state())[1])
+        def stop():
+            self._stop()
+            from .model_worker import kill_all               # the models leave the graphics card now, not when the window closes
+            kill_all()
+            return self._state()
+        return await self._run(stop)
 
     async def handover(self, request):
         if self.engine is None:
@@ -851,7 +877,7 @@ class PartyService:
         if e is None or e.output is not out:
             return
         with e.lock:
-            if sid and str(out.sid) != sid:
+            if getattr(e, "ended", False) or (sid and str(out.sid) != sid):
                 return                                       # (it asked twice: restarted already)
             if e.gate.paused and not e.show_moment_hold:
                 e._speaker_dropped = True                    # (paused meanwhile: it restarts with the music)
@@ -871,7 +897,7 @@ class PartyService:
             self.store.pop("refresh_token", None)
         self.store["client_id"] = cid
         self._save_store()
-        return web.json_response(self._state())
+        return web.json_response(await asyncio.get_running_loop().run_in_executor(None, self._state))
 
     async def login(self, request):
         if not self.spotify.client_id:
@@ -956,7 +982,10 @@ class PartyService:
         if self.studio.cast.cast is not None:
             body["speakers"] = "cast"                       # casting: the room is the Cast speaker
         try:
-            self._start(body)
+            with _TURN:
+                if self.engine is not None:                    # started by hand while the speaker was being connected
+                    return
+                self._start(body)
             self.auto_error = ""
         except Exception as e:  # noqa: BLE001 - shown in Settings
             self.auto_error = f"{type(e).__name__}: {e}"
@@ -1436,9 +1465,9 @@ class PartyService:
             raise web.HTTPForbidden()
         body = await request.json()
         if body.get("on") and self.party_energy < 1.0:
-            room = None
-            if self.engine is not None:
-                room = (self.engine.state().get("room") or {}).get("key")
+            room, engine = None, self.engine
+            if engine is not None:
+                room = ((await asyncio.get_running_loop().run_in_executor(None, engine.state)).get("room") or {}).get("key")
             self.energy_ramp = {"from": round(self.party_energy, 3), "start": time.time(),
                                "minutes": float(body.get("minutes") or self.RAMP_MINUTES), "song": room, "waiting": room is None}
         else:
@@ -1712,7 +1741,7 @@ class PartyService:
             cfg["party_fetch"] = bool(body["fetch"])
             self.playlist_learning.fetch = self.fetch if body["fetch"] else None
         self.save_config(cfg)
-        return web.json_response(self._state())
+        return web.json_response(await asyncio.get_running_loop().run_in_executor(None, self._state))
 
     async def player_open(self, request):
         return await self._run(lambda: (self.hidden.start(), self._state())[1])
@@ -1726,4 +1755,4 @@ class PartyService:
 
     async def signout(self, request):
         self.spotify.sign_out()
-        return web.json_response(self._state())
+        return web.json_response(await asyncio.get_running_loop().run_in_executor(None, self._state))

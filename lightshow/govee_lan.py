@@ -18,6 +18,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -83,8 +84,8 @@ class GoveeDevice:
     def status(self, timeout: float = 1.0) -> dict | None:
         with _listener(timeout) as ls:
             self.send("devStatus")
-            for _, msg in _drain(ls, timeout):
-                if msg.get("cmd") == "devStatus":
+            for ip, msg in _drain(ls, timeout):
+                if ip == self.ip and msg.get("cmd") == "devStatus":      # (another light's answer can come in here too)
                     return msg.get("data")
         return None
 
@@ -142,15 +143,24 @@ class _listener:
     def __init__(self, timeout: float):
         self.timeout = timeout
 
+    # One at a time: with two open on the one port, each answer reaches just one of them, often the wrong one
+    _turn = threading.Lock()
+
     def __enter__(self) -> socket.socket:
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("", LISTEN_PORT))
-        self.sock.settimeout(self.timeout)
-        return self.sock
+        self._turn.acquire()
+        try:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("", LISTEN_PORT))
+            self.sock.settimeout(self.timeout)
+            return self.sock
+        except BaseException:
+            self._turn.release()
+            raise
 
     def __exit__(self, *exc):
         self.sock.close()
+        self._turn.release()
 
 
 def _drain(sock: socket.socket, timeout: float):

@@ -388,8 +388,11 @@ def main(argv=None):
             try:
                 with open(cfg_path, encoding="utf-8") as fh:
                     cfg = json.load(fh)
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 cfg = {}
+            except (OSError, ValueError) as e:           # (saved over, every other setting would be lost)
+                print(f"Not saved: {cfg_path} could not be read ({type(e).__name__}: {e})")
+                return 1
             cfg.setdefault("cast_offsets", {})[args.device] = offset
             cfg["cast_offset_ms"] = offset
             tmp = cfg_path + ".tmp"

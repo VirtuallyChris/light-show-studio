@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -105,6 +106,8 @@ class SpotifyClient:
         self.state = ""
         self.last_error = ""
         self.artist_cache: dict[str, list[str]] = {}
+        self._token_lock = threading.RLock()
+        self._wait_until = 0.0                           # Spotify asked for a pause between questions (429)
 
     # -- sign-in -----------------------------------------------------------------------
     @property
@@ -158,11 +161,12 @@ class SpotifyClient:
 
     def token(self) -> str:
         """A current access token (for the calls here, and for the studio's own player page)."""
-        if not self.access_token or self.clock() >= self.expires_at:
-            if not self.store.get("refresh_token"):
-                raise PermissionError("not signed in to Spotify")
-            self._token_request({"grant_type": "refresh_token", "refresh_token": self.store["refresh_token"], "client_id": self.client_id})
-        return self.access_token
+        with self._token_lock:                             # (two at once: the second used a refresh token the first had just replaced)
+            if not self.access_token or self.clock() >= self.expires_at:
+                if not self.store.get("refresh_token"):
+                    raise PermissionError("not signed in to Spotify")
+                self._token_request({"grant_type": "refresh_token", "refresh_token": self.store["refresh_token"], "client_id": self.client_id})
+            return self.access_token
 
     # -- calls -------------------------------------------------------------------------
     def _call(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -184,14 +188,23 @@ class SpotifyClient:
             parsed = {}
         if status >= 400:
             self.last_error = f"{status}: {(parsed.get('error') or {}).get('message', '') if isinstance(parsed.get('error'), dict) else parsed.get('error', '')}"
+            if status == 429:
+                self._wait_until = self.clock() + 5.0
+        elif method == "GET":
+            self.last_error = ""
         return status, parsed
 
     def _done(self, method: str, path: str, body: dict | None = None) -> bool:
         return self._call(method, path, body)[0] in (200, 202, 204)
 
     def now_playing(self) -> NowPlaying:
+        # (a busy or broken Spotify is not "nothing is playing": read so, the party took it for a stop)
+        if self.clock() < self._wait_until:
+            raise ConnectionError(f"Spotify is busy ({self.last_error})")
         status, data = self._call("GET", "/me/player?additional_types=track")
         now = self.clock()
+        if status == 429 or status >= 500:
+            raise ConnectionError(f"Spotify answered {self.last_error or status}")
         if status == 204 or not data:
             return NowPlaying(None, fetched_at=now)
         return NowPlaying(parse_track(data.get("item")), float(data.get("progress_ms") or 0) / 1000.0, bool(data.get("is_playing")),
@@ -267,7 +280,9 @@ class SpotifyClient:
         for aid in track.artist_ids[:3]:
             if aid not in self.artist_cache:
                 status, data = self._call("GET", f"/artists/{aid}")
-                self.artist_cache[aid] = list(data.get("genres") or []) if status == 200 else []
+                if status != 200:                          # (not remembered: asked again with the next song)
+                    continue
+                self.artist_cache[aid] = list(data.get("genres") or [])
             out += [g for g in self.artist_cache[aid] if g not in out]
         return out
 

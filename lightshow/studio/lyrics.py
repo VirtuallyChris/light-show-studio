@@ -206,6 +206,8 @@ def lookup(title: str, artist: str, album: str = "", duration: float | None = No
         q["duration"] = str(round(duration))
     def ask(url):
         status, body = get(url)
+        if status == 429 or status >= 500:                # busy or down, not "it has none": saved as that, never asked again
+            raise ConnectionError(f"LRCLIB answered {status}")
         if status != 200:
             return []
         try:

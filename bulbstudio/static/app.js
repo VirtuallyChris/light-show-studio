@@ -60,6 +60,7 @@ window.addEventListener('hashchange', route);
 // ---------- home ---------------------------------------------------------------------------
 async function openHome() {
   stopHere();
+  await flushSave();
   S.view = 'home'; S.show = null;
   $('editor').hidden = true; $('home').hidden = false;
   document.title = 'Bulb Studio';
@@ -234,7 +235,12 @@ window.addEventListener('drop', e => {
 // ---------- saving and the server's frames ------------------------------------------------------
 function save() {
   clearTimeout(save.timer);
-  save.timer = setTimeout(() => { if (S.show) post(`/api/shows/${S.show.id}`, S.show); }, 400);
+  save.timer = setTimeout(flushSave, 400);
+}
+function flushSave() {                       // now: also as the show is left (a change made just before going back was lost)
+  if (!save.timer) return;
+  clearTimeout(save.timer); save.timer = null;
+  if (S.show) return post(`/api/shows/${S.show.id}`, S.show);
 }
 function rerender() {
   clearTimeout(rerender.timer);
@@ -262,6 +268,7 @@ function undo(redo) {
   to.push(JSON.stringify(S.show.layers));
   S.show.layers = JSON.parse(from.pop());
   if (!findClip(S.sel)) S.sel = null;
+  $('inspector').dataset.clip = '';            // (drawn afresh: its sliders held the clip as it was before)
   changed();
 }
 

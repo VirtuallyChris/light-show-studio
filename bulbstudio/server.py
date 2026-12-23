@@ -48,18 +48,32 @@ def slug(name: str) -> str:
 
 
 def _read_json(path: str, default):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
+    """`default` when there is no such file, or it is damaged. One that can't be read right now is tried again, then
+    raises: taken for empty, the next save wrote the settings (the Govee key) away."""
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return default
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 def _write_json(path: str, doc) -> None:
-    tmp = path + ".tmp"
+    tmp = f"{path}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=1)
-    os.replace(tmp, path)
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:                        # Windows: something has it open for a moment
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 class App:
@@ -82,6 +96,8 @@ class App:
         self.speakers = speakers
         self.lan_ip = govee_lan.local_ip() or "127.0.0.1"
         self.cfg_lock = threading.Lock()
+        self.start_lock = threading.Lock()               # one show starting at a time: two could take the same bulb
+        self.closing = False
         self.usage = CloudUsage(load=lambda: self.config().get("cloud_usage"), save=self._save_usage)
         self.client = None
         self._reset_client()
@@ -129,8 +145,8 @@ class App:
     def _update_config(self, **changes) -> None:
         with self.cfg_lock:
             cfg = self.config()
-            cfg.update(changes)
-            _write_json(self.config_path, cfg)
+            if any(cfg.get(k) != v for k, v in changes.items()):
+                _write_json(self.config_path, {**cfg, **changes})
 
     def _save_usage(self, usage: dict) -> None:
         self._update_config(cloud_usage=usage)
@@ -183,6 +199,13 @@ class App:
         on the network still fetches its looping sound."""
         if request.remote not in ("127.0.0.1", "::1", self.lan_ip) and not request.path.startswith("/api/loop/"):
             return web.Response(status=403, text="Bulb Studio opens on the computer it runs on.")
+        # A change, or the live connection, only from Bulb Studio's own window (or the studio, which is no web page): any
+        # website open in a browser here could send them too
+        if request.method not in ("GET", "HEAD") or request.path == "/ws":
+            host, origin = (request.headers.get("Host") or "").lower(), request.headers.get("Origin")
+            if host.rsplit(":", 1)[0] not in ("127.0.0.1", "localhost", "[::1]", self.lan_ip) or (
+                    origin is not None and origin.lower().partition("://")[2] != host):
+                return web.Response(status=403, text="This came from another website.")
         return await handler(request)
 
     @web.middleware
@@ -239,12 +262,19 @@ class App:
             r.update_show(doc)
         return web.json_response({"ok": True})
 
+    async def _end(self, sid: str) -> None:
+        """Its show stopped, its bulb put back and its speaker let go, before it is forgotten (forgotten first, the same
+        show started again at once fought the old one for the bulb)."""
+        r = self.runners.get(sid)
+        if r is not None:
+            await asyncio.get_running_loop().run_in_executor(None, r.stop, True)
+            if self.runners.get(sid) is r:
+                del self.runners[sid]
+
     async def delete_show(self, request):
         sid = request.match_info["id"]
         d = self.show_dir(sid)
-        r = self.runners.pop(sid, None)
-        if r is not None:
-            r.stop()
+        await self._end(sid)
         self.sounds.pop(sid, None)
         shutil.rmtree(d, ignore_errors=True)
         return web.json_response({"ok": True})
@@ -264,9 +294,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             os.remove(tmp)
             return web.json_response({"error": f"could not read that sound: {e}"}, status=400)
-        r = self.runners.pop(sid, None)
-        if r is not None:
-            r.stop()
+        await self._end(sid)
         os.replace(tmp, os.path.join(d, "sound.wav"))
         show["duration"] = round(snd.duration, 4)
         show["source"] = request.query.get("name") or show.get("source") or ""
@@ -342,6 +370,10 @@ class App:
     def _start(self, sid: str, at: float = 0.0, here: bool = False) -> str:
         """Start a show (`here`: a preview, its sound played by the editor and only its bulb run from here);
         returns "" or why it cannot start."""
+        with self.start_lock:
+            return "Bulb Studio is closing" if self.closing else self._start_now(sid, at, here)
+
+    def _start_now(self, sid: str, at: float, here: bool) -> str:
         show = self.load(sid)
         snd = self.sound(sid)
         if snd is None:
@@ -351,12 +383,12 @@ class App:
         if not show.get("bulb"):
             return "it has no bulb"
         bulb_id = show["bulb"].get("id")
-        for oid, r in self.runners.items():
+        for oid, r in list(self.runners.items()):
             if oid == sid or not r.active:
                 continue
             if not here and r.speaker == show["speaker"]:
                 return f"{show['speaker']} is already playing {r.show.get('name')}"
-            if (r.show.get("bulb") or {}).get("id") == bulb_id:
+            if r.bulb_id == bulb_id:
                 return f"that bulb is already in {r.show.get('name')}"
         old = self.runners.get(sid)
         if old is not None:
@@ -397,12 +429,12 @@ class App:
         return web.json_response({"ok": not problems, "problems": problems})
 
     async def stop_all(self, request):
-        for r in self.runners.values():
+        for r in list(self.runners.values()):
             r.stop()
         return web.json_response({"ok": True})
 
     async def running(self, request):
-        out = {sid: r.status() for sid, r in self.runners.items() if r.active or r.error}
+        out = {sid: r.status() for sid, r in list(self.runners.items()) if r.active or r.error}
         return web.json_response({"shows": out, "usage": self.usage.snapshot()})
 
     async def loop_stream(self, request):
@@ -464,8 +496,12 @@ class App:
     async def quit(self, why: str) -> None:
         """Stop every show (each bulb put back as it was, each speaker let go), then end."""
         print(f"Quitting: {why}.")
-        await self._shutdown(None)
-        self.exit()
+        try:
+            await self._shutdown(None)
+        except Exception as e:  # noqa: BLE001 - it ends all the same (one failed save left it open, with no window)
+            print(f"closing: {type(e).__name__}: {e}")
+        finally:
+            self.exit()
 
     async def watch_window(self) -> None:
         """Saves the cloud count now and then, and quits if no window ever turned up (it failed to open), or,
@@ -473,7 +509,10 @@ class App:
         idle_since = time.monotonic()
         while True:
             await asyncio.sleep(self.WATCH_S)
-            self.usage.save()
+            try:
+                self.usage.save()
+            except Exception as e:  # noqa: BLE001 - saved the next time round
+                print(f"the count of cloud commands was not saved: {type(e).__name__}: {e}")
             if self.ws_clients or self.any_running():
                 idle_since = time.monotonic()
             elif self.quit_when_idle and time.monotonic() - idle_since > self.IDLE_GRACE_S:
@@ -484,10 +523,11 @@ class App:
                 await self.quit("no window")
 
     async def _shutdown(self, app) -> None:
-        for r in self.runners.values():
-            r.stop()
+        self.closing = True
         loop = asyncio.get_running_loop()
-        await asyncio.gather(*(loop.run_in_executor(None, r.stop, True) for r in self.runners.values()))
+        for r in list(self.runners.values()):
+            r.stop()
+        await asyncio.gather(*(loop.run_in_executor(None, r.stop, True) for r in list(self.runners.values())))
         self.usage.save()
 
 

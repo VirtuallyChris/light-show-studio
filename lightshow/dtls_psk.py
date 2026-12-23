@@ -227,6 +227,23 @@ class DtlsPskClient:
         if not self.connected:
             raise DtlsError("not connected")
         self.send_datagram(self._record(APPLICATION_DATA, data))
+        self._still_open()
+
+    def _still_open(self) -> None:
+        """Raises once the server has ended the session (another app took the area, or the bridge restarted): sending goes
+        on without a word otherwise, and the lights stood still until the show was started again."""
+        self.sock.settimeout(0)
+        try:
+            for _ in range(8):
+                for kind, seq, frag in self._records(self.sock.recv(4096)):
+                    if kind == ALERT and seq[:2] == b"\x00\x01":
+                        self._open(kind, seq, frag)              # (raises if it is not really the server's)
+                        self.connected = False
+                        raise DtlsError("the bridge ended the stream")
+        except (BlockingIOError, socket.timeout):
+            pass
+        finally:
+            self.sock.settimeout(self.timeout)
 
     def close(self) -> None:
         try:

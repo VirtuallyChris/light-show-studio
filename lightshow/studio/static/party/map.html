@@ -202,6 +202,7 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
     [S.doc.plan.width_ft, S.doc.plan.depth_ft] = bounds();
     clearTimeout(saveTimer); $('#saved').textContent = '…';
     saveTimer = setTimeout(async () => {
+      saveTimer = null;
       try {
         const r = await (await fetch('/api/space', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S.doc) })).json();
         if (r.error) throw new Error(r.error);
@@ -209,6 +210,11 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
       } catch (e) { $('#saved').textContent = ''; err(e.message); }
     }, 400);
   }
+
+  addEventListener('pagehide', () => {         // (left within the moment before it is saved)
+    if (!saveTimer) return; clearTimeout(saveTimer); saveTimer = null;
+    fetch('/api/space', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S.doc) }).catch(() => {});
+  });
 
   // -- where each segment is (the same as space.py positions) -----------------------------------
   function fillTubes(tubes, count) {          // (as space.py fill_tubes: the tubes strung like a strip)
@@ -312,6 +318,7 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
     g.beginPath(); g.moveTo(x0, y0); g.lineTo(x0 + 5 * S.view.s, y0); g.moveTo(x0, y0 - 4 * dpr); g.lineTo(x0, y0 + 4 * dpr); g.moveTo(x0 + 5 * S.view.s, y0 - 4 * dpr); g.lineTo(x0 + 5 * S.view.s, y0 + 4 * dpr); g.stroke();
     g.fillStyle = `rgba(${ink},0.55)`; g.font = `600 ${10 * dpr}px system-ui`; g.textAlign = 'left'; g.fillText('5 ft', x0, y0 - 8 * dpr);
   }
+  let frame = 0;
   function draw() {
     g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cv.width, cv.height);
     if (!S.doc) return;                                  // (not loaded yet)
@@ -343,7 +350,7 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
     }
     if (S.doc.center) { const [sx, sy] = toScreen(...S.doc.center); g.strokeStyle = '#16a34a'; g.lineWidth = 2 * dpr; g.beginPath(); g.moveTo(sx - 10 * dpr, sy); g.lineTo(sx + 10 * dpr, sy); g.moveTo(sx, sy - 10 * dpr); g.lineTo(sx, sy + 10 * dpr); g.stroke(); }
     if (S.preview && S.preview.point) { const [sx, sy] = toScreen(...S.preview.point); g.strokeStyle = '#db2777'; g.lineWidth = 2 * dpr; g.beginPath(); g.arc(sx, sy, (S.preview.kind === 'near' ? 3 * S.view.s : 8 * dpr), 0, 7); g.stroke(); }
-    if (S.preview) requestAnimationFrame(draw);
+    cancelAnimationFrame(frame); if (S.preview) frame = requestAnimationFrame(draw);   // (one: each touch started another, all drawing at once)
   }
 
   // -- the lights -------------------------------------------------------------------------------
@@ -357,7 +364,7 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
     }
     if (!S.lights.length) el.innerHTML = '<span class="muted">No lights in the party rooms (add rooms first).</span>';
   }
-  const esc = x => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const esc = x => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
   function ensureMap(l) {
     if (S.doc.lights[l.key]) return S.doc.lights[l.key];
     return (S.doc.lights[l.key] = l.kind === 'strip' ? { kind: 'strip', anchors: [] } : l.kind === 'pole' ? { kind: 'pole', x: null, y: null } : { kind: 'tubes', tubes: Array(TUBE_COUNT).fill(null) });
@@ -635,10 +642,11 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
       || '<span class="muted">No rooms yet: add them first (Home › Rooms on the computer, or Rooms › Edit rooms on your phone).</span>';
     for (const b of $('#onmap').querySelectorAll('[data-i]')) b.onclick = async () => {
       const r = S.rooms[+b.dataset.i];
+      const was = JSON.parse(JSON.stringify(S.rooms));   // (another page's changes since are kept)
       if (r.map === false) delete r.map; else r.map = false;
       renderBuilder();
       try {
-        const doc = await (await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rooms: S.rooms }) })).json();
+        const doc = await (await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rooms: S.rooms, was }) })).json();
         if (doc.rooms) S.rooms = doc.rooms;
       } catch (e) { err('The rooms were not saved'); }
       pickLights();

@@ -29,8 +29,11 @@ def ensure_sink() -> str | None:
     if not available():
         return None
     try:
-        if any(line.split("\t")[1:2] == [SINK] for line in _pactl("list", "short", "sinks").splitlines()):
-            return DESCRIPTION
+        for line in _pactl("list", "short", "sinks").splitlines():
+            if line.split("\t")[1:2] == [SINK]:
+                if not _module:                       # left by a studio that crashed: this one takes it away when it stops
+                    _module[:] = [m.split("\t")[0] for m in _pactl("list", "short", "modules").splitlines() if f"sink_name={SINK}" in m][:1]
+                return DESCRIPTION
         default = _pactl("get-default-sink")
         safe = DESCRIPTION.replace(" ", "\\ ")
         _module[:] = [_pactl("load-module", "module-null-sink", f"sink_name={SINK}", f'sink_properties=device.description="{safe}"')]

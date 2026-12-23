@@ -321,10 +321,15 @@
     autoBuild(true);
     return 'rebuilt';
   }
-  function changed() { if (P()) P().drops = dropsOf(P()); reviewRebuild(true); reviewCustom(); if (S.relay && S.relay.live && S.relay.onEdit) S.relay.onEdit(); scheduleSave(); draw(); }
+  /** Is the party's own song on screen? (Another song can be opened while a party plays: an edit to it was saved into
+   *  the party's song.) */
+  const partyEdit = () => !!(S.relay && S.relay.live && S.analysis && S.analysis === S.relay.analysis);
+  function changed() { if (P()) P().drops = dropsOf(P()); reviewRebuild(true); reviewCustom(); if (partyEdit() && S.relay.onEdit) S.relay.onEdit(); scheduleSave(); draw(); }
   function undo() { if (!S.undo.length) return; S.redo.push(snapshot()); S.project = JSON.parse(S.undo.pop()); S.view.sel = null; S.view.multi = []; inspector(); changed(); }
   function redo() { if (!S.redo.length) return; S.undo.push(snapshot()); S.project = JSON.parse(S.redo.pop()); S.view.sel = null; S.view.multi = []; inspector(); changed(); }
   function scheduleSave() { clearTimeout(S.saveTimer); S.saveTimer = setTimeout(save, 1500); }
+  /** A change still waiting to be saved, saved now: another song is about to take its place. */
+  const flushSave = () => (S.saveTimer ? save() : Promise.resolve(false));
   /** copy the UI-held settings into the project and hand it back, ready to send */
   function collectProject() {
     P().name = $('#projectName').value || S.name;
@@ -333,7 +338,8 @@
     return P();
   }
   async function save() {
-    if (P() && S.relay && S.relay.live) return partySave(false);
+    clearTimeout(S.saveTimer); S.saveTimer = null;
+    if (P() && partyEdit()) return partySave(false);
     if (!P() || !S.name || S.review) return false;   // a song under review is not a show
     collectProject();
     try {
@@ -344,8 +350,8 @@
   }
   /** Save a show rebuilt because it was out of date, keeping the version it replaces. */
   async function saveBackedUp() {
-    if (!P() || !S.name || (S.relay && S.relay.live)) return false;
-    clearTimeout(S.saveTimer);
+    if (!P() || !S.name || partyEdit()) return false;
+    clearTimeout(S.saveTimer); S.saveTimer = null;
     try { return (await postJson(`/api/projects/${encodeURIComponent(S.name)}?backup=1`, collectProject())).ok; }
     catch (e) { return false; }
   }
@@ -379,7 +385,7 @@
   }
   /** Save, and say what happened (the button and Ctrl+S). */
   async function saveNow() {
-    if (S.relay && S.relay.live) return partySave(true);
+    if (partyEdit()) return partySave(true);
     if (!P() || !S.name) return toast('Open a song first.', true);
     if (await save()) toast(`Saved ${niceName(S.name)}`);
   }
@@ -400,12 +406,18 @@
   }
   async function openProject(name) {
     busy(`Loading ${name}…`);
-    try { const r = await fetch(`/api/projects/${encodeURIComponent(name)}`); await loadResponse(r); }
+    const seq = ++loadSeq;                                    // (as it was clicked: the last click wins, whichever answers last)
+    try { await flushSave(); const r = await fetch(`/api/projects/${encodeURIComponent(name)}`); await loadResponse(r, seq); }
     catch (e) { toast('Load failed: ' + e, true); } finally { busy(null); }
   }
-  async function loadResponse(r) {
+  let loadSeq = 0;
+  /** Shows the song a request answered with. False if it could not be opened, or another was opened meanwhile (a slow
+   *  answer to the first of two clicks came last, and mixed one song's music with the other's show). */
+  async function loadResponse(r, seq = ++loadSeq) {
     const data = await r.json();
-    if (data.error) { toast(data.error, true); return; }
+    if (seq !== loadSeq) return false;
+    if (data.error) { toast(data.error, true); return false; }
+    if (!S.review) flushSave();
     S.reviewData = data.review || null;                                  // (a song in review: its truth, Claude's suggestion)
     if (!data.review && S.review) { await reviewSaveCustom(); await reviewKeep(false); S.review = null; reviewBar(); }   // a saved show opened: review ends
     stopPlayback();
@@ -415,7 +427,7 @@
     migrateProject(S.project);
     const fresh = freshenSaved(data);
     $('#projectName').value = niceName(S.project.name || S.name);
-    if (fresh === 'rebuilt') { clearTimeout(S.saveTimer); await saveBackedUp(); }    // now, before its usual save could
+    if (fresh === 'rebuilt') { clearTimeout(S.saveTimer); S.saveTimer = null; await saveBackedUp(); if (seq !== loadSeq) return false; }    // now, before its usual save could
     $('#bpm').value = S.project.bpm.toFixed(2);
     $('#latency').value = S.defaults.lightOffset ?? 30;           // the lights' own delay: the same for every song
     // an offset typed for this project wins; otherwise the connected speaker's own measured delay
@@ -427,10 +439,12 @@
     S.undo.length = 0; S.redo.length = 0; S.view.sel = null; S.view.multi = []; S.audio.pos = 0;
     busy('Decoding audio…');
     await loadAudio(data.audio_url);
+    if (S.analysis !== data.analysis) return false;
     zoomFit(); inspector(); draw();
     toast(`${niceName(S.name)}: ${S.project.bpm.toFixed(1)} bpm, ${S.project.sections.length} sections, ${S.project.drops.length} drops` + (S.analysis.structure_source === 'loudness+songformer' ? ' · timed by SongFormer' : ''));
     if (fresh === 'rebuilt') toast(`${niceName(S.name)}: rebuilt with the latest show logic (the old show is kept as a backup)`);
     else if (fresh === 'edited') toast(`${niceName(S.name)} was built by older show logic. It has your own changes, so it is left as it is: press Auto-build show to rebuild it.`, true);
+    return true;
   }
   // ---- Review: the learned Party songs with no saved show, one after another, their sections set right by
   // ear (review.py). Moving on keeps any change to the sections in the section truth (what the rules that
@@ -507,8 +521,11 @@
     if (!R.edit) try { localStorage.setItem('lss-review', song.id); } catch (e) { /* no storage: it starts at the first unreviewed */ }
     busy(`Opening ${song.label}…`);
     try {
-      const r = await fetch('/api/review/song/' + encodeURIComponent(song.id));
-      R.id = null; await loadResponse(r);
+      const seq = ++loadSeq, r = await fetch('/api/review/song/' + encodeURIComponent(song.id));
+      if (seq !== loadSeq) return;                             // (another was opened meanwhile: it is the one on screen)
+      R.id = null;
+      // (not opened: the song before is still on screen, and its sections would have been kept as this one's)
+      if (!await loadResponse(r, seq)) { reviewBar(); return; }
       if (S.analysis) { autoBuild(true); draw(); }                       // (its show, to judge the sections by)
       R.id = song.id; R.orig = R.found = R.built = secKey(); R.beats = P().beats.slice(); R.clips = clipSig(); R.custom = false; R.savedAs = null;   // (the lights as built: a change to them is a hand edit)
       // Claude suggested sections for it: they show first, M flips to the labeler's (R.found), Done keeps what shows;
@@ -590,8 +607,8 @@
   // ------------------------------------------------------------------ audio
   async function loadAudio(url) {
     if (!S.audio.ctx) S.audio.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const ab = await (await fetch(url)).arrayBuffer();
-    S.audio.buffer = await S.audio.ctx.decodeAudioData(ab);
+    const song = S.analysis, ab = await (await fetch(url)).arrayBuffer(), buffer = await S.audio.ctx.decodeAudioData(ab);
+    if (S.analysis === song) S.audio.buffer = buffer;                 // (else another song was opened meanwhile)
   }
   function pos() {
     if (S.show_moment && S.show_moment.live) return clamp(S.show_moment.pos(), 0, duration());     // a phone remote moment is playing one of your shows
@@ -660,7 +677,7 @@
   async function loadCastDevices(rescan = false) {
     const sel = $('#castDevice'); const cur = sel.value;
     try { const list = await castApi('devices' + (rescan ? '?rescan=1' : '')); S.cast.devices = list;
-      sel.innerHTML = '<option value="">This computer</option>' + list.map(d => `<option value="${d.name}">${d.type === 'group' ? '🔊 ' : ''}${d.name}${d.type === 'group' ? ' (group)' : ''}</option>`).join('');
+      sel.innerHTML = '<option value="">This computer</option>' + list.map(d => `<option value="${esc(d.name)}">${d.type === 'group' ? '🔊 ' : ''}${esc(d.name)}${d.type === 'group' ? ' (group)' : ''}</option>`).join('');
       sel.value = cur; } catch (e) { /* no cast library or no devices */ }
   }
   async function castStart() {
@@ -1074,7 +1091,7 @@
   let roomsDoc = null;
   async function saveRooms(rooms) {
     try {
-      const r = await postJson('/api/rooms?devices=1', { rooms });
+      const r = await postJson('/api/rooms?devices=1', { rooms, was: roomsDoc && roomsDoc.rooms });   // (was: another page's changes since are kept)
       roomsDoc = await r.json(); S.rooms = roomsDoc.rooms; renderRooms(); renderLights(); sendSelect(); saveSelection(); S.forceSend = true;
     } catch (e) { toast('Could not save the rooms', true); }
   }
@@ -2087,11 +2104,10 @@
       if (h.type === 'wave' && $('#beatEdit').checked) { beginChange(); const t = h.t; const i = p.beats.findIndex(b => b > t); if (i < 0) p.beats.push(t); else p.beats.splice(i, 0, t); S.view.sel = { type: 'beat', index: i < 0 ? p.beats.length - 1 : i }; inspector(); changed(); return; }
       const st = snapTime(h.t, e); seek(st); S.view.sel = null; inspector(); S.view.drag = { type: 'scrub', last: st }; draw(); return;
     }
-    if (h.type === 'beat') { S.view.sel = { type: 'beat', index: h.index }; inspector(); if ($('#beatEdit').checked) { beginChange(); S.view.drag = { type: 'beat', index: h.index }; } draw(); return; }
+    if (h.type === 'beat') { S.view.sel = { type: 'beat', index: h.index }; inspector(); if ($('#beatEdit').checked) S.view.drag = { press: beginPress(), type: 'beat', index: h.index }; draw(); return; }
     if (h.type === 'section') { S.view.sel = { type: 'section', index: h.index }; inspector(); draw(); return; }
     if (h.type === 'section-edge') {
-      beginChange();
-      S.view.drag = { type: 'section-edge', index: h.index }; return;
+      S.view.drag = { press: beginPress(), type: 'section-edge', index: h.index }; return;
     }
     if (h.type === 'clip') {
       const { clip } = findClip(h.id);
@@ -2154,8 +2170,8 @@
       if (delta !== d.delta && moveGroup(d.items, delta)) { d.delta = delta; d.moved = true; draw(); }
       return;
     }
-    if (d.type === 'beat') { p.beats[d.index] = t; p.beats.sort((a, b) => a - b); d.index = p.beats.indexOf(t); S.view.sel = { type: 'beat', index: d.index }; draw(); return; }
-    if (d.type === 'section-edge') { const s = p.sections[d.index], prev = p.sections[d.index - 1]; const nt = beatToTime(snapBeat(b)); if (nt > prev.start + 0.5 && nt < s.end - 0.5) { s.start = nt; prev.end = nt; reviewRebuild(false); draw(); } return; }
+    if (d.type === 'beat') { d.moved = true; p.beats[d.index] = t; p.beats.sort((a, b) => a - b); d.index = p.beats.indexOf(t); S.view.sel = { type: 'beat', index: d.index }; draw(); return; }
+    if (d.type === 'section-edge') { const s = p.sections[d.index], prev = p.sections[d.index - 1]; const nt = beatToTime(snapBeat(b)); if (nt > prev.start + 0.5 && nt < s.end - 0.5 && nt !== s.start) { d.moved = true; s.start = nt; prev.end = nt; reviewRebuild(false); draw(); } return; }
     if (d.type === 'clip') {
       const c = d.clip; d.moved = true;
       const laneOf = p.lanes[d.lane];
@@ -2181,6 +2197,7 @@
       if (Math.abs(d.x - d.x0) < 4 && Math.abs(d.y - d.y0) < 4) { draw(); return; }   // a plain click, already cleared
       setSelection(d.add.concat(d.hits)); return;
     }
+    if ((d.type === 'beat' || d.type === 'section-edge') && !d.moved) { cancelPress(d.press); return; }   // a click, nothing to undo
     if (d.type === 'groupedge') {
       if (!d.moved) { cancelPress(d.press); return; }
       inspector(); changed(); return;
@@ -2472,9 +2489,8 @@
           ${Object.entries(p.palettes).map(([nm, cols]) => `<div class="pal-opt" data-pal="${nm}"><div class="bar" style="background:linear-gradient(90deg,${cols.join(',')})"></div><div class="nm">${nm}</div></div>`).join('')}
           <div class="pal-opt ${single ? 'sel' : ''}" data-pal="__single"><div class="bar" style="background:${single || clipPaletteHex(items[0].clip)[0]}"></div><div class="nm">Single color…</div></div>
         </div>${single ? `<div class="color-row big-swatches"><input type="color" id="gSingle" value="${single}" title="One color for every selected clip"></div>` : ''}</div>` + help;
-      const gs = $('#gSingle'); if (gs) { gs.oninput = () => { for (const i of items) i.clip.palette = [gs.value]; scheduleSave(); draw(); }; gs.onchange = () => beginChange(); }
-      $('#gOp').oninput = ev => { const v = parseFloat(ev.target.value); for (const i of items) i.clip.opacity = v; ev.target.nextElementSibling.textContent = Math.round(v * 100) + '%'; scheduleSave(); draw(); };
-      $('#gOp').onchange = () => beginChange();
+      const gs = $('#gSingle'); if (gs) { gs.oninput = () => { for (const i of items) i.clip.palette = [gs.value]; changed(); }; }
+      $('#gOp').oninput = ev => { const v = parseFloat(ev.target.value); for (const i of items) i.clip.opacity = v; ev.target.nextElementSibling.textContent = Math.round(v * 100) + '%'; changed(); };
       $('#gCopy').onclick = copySelection; $('#gCut').onclick = cutSelection; $('#gDup').onclick = duplicateSelection; $('#gDel').onclick = () => deleteSelection();
       el.querySelectorAll('#gPalGrid .pal-opt').forEach(opt => opt.onclick = () => { beginChange(); const v = opt.dataset.pal; const one = clipPaletteHex(items[0].clip)[0]; for (const i of items) i.clip.palette = v === '__single' ? [one] : v === '' ? null : v; inspector(); changed(); });
       return;
@@ -2514,17 +2530,14 @@
       if (!Object.keys(e.params).length) html += '<div class="hint">No parameters.</div>';
       html += `</div><div class="panel"><div class="btns"><button id="cDup" class="small">Duplicate</button><button id="cFill" class="small">Fill section</button><button id="cDel" class="small">Delete</button></div></div>`;
       el.innerHTML = html;
-      const upd = () => { scheduleSave(); draw(); };
+      const upd = () => changed();
       $('#cLane').onchange = ev => { const target = p.lanes[+ev.target.value]; if (overlaps(target, clip.start, clip.len)) { toast('No room on that layer at this position', true); ev.target.value = String(p.lanes.indexOf(lane)); return; } beginChange(); lane.clips = lane.clips.filter(c => c !== clip); target.clips.push(clip); inspector(); upd(); };
       $('#cLen').onchange = ev => { beginChange(); let L = Math.max(0.25, parseFloat(ev.target.value) || 1); const nextStart = Math.min(Infinity, ...lane.clips.filter(k => k !== clip && k.start >= clip.start + clip.len - 0.001).map(k => k.start)); if (clip.start + L > nextStart) { L = nextStart - clip.start; toast('Shortened to the next clip on this layer'); } clip.len = L; ev.target.value = L; upd(); };
       $('#cOp').oninput = ev => { clip.opacity = parseFloat(ev.target.value); ev.target.nextElementSibling.textContent = Math.round(clip.opacity * 100) + '%'; upd(); };
-      $('#cOp').onchange = () => beginChange();
       $('#cBlend').onchange = ev => { beginChange(); clip.blend = ev.target.value; upd(); };
       $('#cTarget').onchange = ev => { beginChange(); if (ev.target.value) clip.target = ev.target.value; else delete clip.target; upd(); };
       $('#cDuck').oninput = ev => { clip.duck = parseFloat(ev.target.value); ev.target.nextElementSibling.textContent = Math.round(clip.duck * 100) + '%'; upd(); };
-      $('#cDuck').onchange = () => beginChange();
       $('#cBass').oninput = ev => { clip.bassPump = parseFloat(ev.target.value); ev.target.nextElementSibling.textContent = Math.round(clip.bassPump * 100) + '%'; upd(); };
-      $('#cBass').onchange = () => beginChange();
       $('#cFi').onchange = ev => { beginChange(); clip.fadeIn = parseFloat(ev.target.value) || 0; upd(); };
       $('#cFo').onchange = ev => { beginChange(); clip.fadeOut = parseFloat(ev.target.value) || 0; upd(); };
       el.querySelectorAll('#cPalGrid .pal-opt').forEach(opt => opt.onclick = () => {
@@ -2534,7 +2547,7 @@
         else clip.palette = v === '' ? null : v;
         inspector(); upd();
       });
-      el.querySelectorAll('#cCols input[type=color]').forEach(inp => { inp.oninput = () => { clip.palette[+inp.dataset.i] = inp.value; upd(); }; inp.onchange = () => beginChange(); });
+      el.querySelectorAll('#cCols input[type=color]').forEach(inp => { inp.oninput = () => { clip.palette[+inp.dataset.i] = inp.value; upd(); }; });
       const colAdd = $('#cColAdd'), colRem = $('#cColRem');
       if (colAdd) colAdd.onclick = () => { beginChange(); clip.palette.push('#ffffff'); inspector(); upd(); };
       if (colRem) colRem.onclick = () => { if (clip.palette.length > 1) { beginChange(); clip.palette.pop(); inspector(); upd(); } };
@@ -2542,7 +2555,6 @@
         const k = inp.dataset.p, d = e.params[k];
         const read = () => d.type === 'bool' ? inp.checked : d.type === 'select' ? inp.value : parseFloat(inp.value);
         inp.oninput = () => { clip.params[k] = read(); if (d.type === 'range') inp.nextElementSibling.textContent = (+inp.value).toFixed(d.step >= 1 ? 0 : 2); upd(); };
-        inp.onchange = () => { beginChange(); clip.params[k] = read(); upd(); };
       });
       $('#cDup').onclick = duplicateSelection; $('#cDel').onclick = () => deleteSelection();
       $('#cFill').onclick = () => { const s = p.sections.find(s => beatToTime(clip.start) >= s.start - 0.01 && beatToTime(clip.start) < s.end); if (!s) return; const st = Math.round(timeToBeat(s.start)), ln = Math.round(timeToBeat(s.end)) - st; if (overlaps(lane, st, ln, clip)) return toast('Another clip on this layer is in the way', true); beginChange(); clip.start = st; clip.len = ln; inspector(); upd(); };
@@ -3760,7 +3772,7 @@
           if (c === solo || c.alone || c.effect === 'dark' || c1 <= s0 || c.start >= s1) { keep.push(c); continue; }
           // the part before it and after it, a scrap under two beats left out (after it, that is the beat of black)
           if (s0 - c.start >= 2) keep.push({ ...c, len: s0 - c.start });
-          if (c1 - s1 >= 2) keep.push({ ...c, id: c.start < s0 ? uid() : c.id, start: s1, len: c1 - s1 });
+          if (c1 - s1 >= 2) keep.push({ ...c, params: { ...c.params }, id: c.start < s0 ? uid() : c.id, start: s1, len: c1 - s1 });
         }
         lane.clips = keep;
       }
@@ -3958,7 +3970,7 @@
       for (const li of [0, 1]) for (const c of [...(p.lanes[li] ? p.lanes[li].clips : [])]) {
         if (c.start < be - 0.5 && c.start + c.len > be + 1) {         // split, and flip the colors after the entrance
           const cols = clipPaletteHex(c), flipped = S.pairMode ? cols.slice().reverse() : contrastPalette(cols);
-          p.lanes[li].clips.push({ ...c, id: uid(), start: be, len: c.start + c.len - be, palette: flipped });
+          p.lanes[li].clips.push({ ...c, params: { ...c.params }, id: uid(), start: be, len: c.start + c.len - be, palette: flipped });
           c.len = be - c.start;
         }
       }
@@ -4181,11 +4193,17 @@
     scheduleSave();
   };
   $('#projectName').onchange = scheduleSave;
+  // A slider or a color dragged in the inspector: what it was is kept at the first move (kept at the end, undo went
+  // back to where it already was). In the capture phase: before the control's own handler changes anything.
+  let sliding = null;
+  $('#inspector').addEventListener('input', e => { const t = e.target; if (sliding === t || !t.matches('input[type=range], input[type=color], [data-p]')) return; sliding = t; beginChange(); }, true);
+  for (const ev of ['change', 'pointerdown', 'focusin']) $('#inspector').addEventListener(ev, () => { sliding = null; }, true);
   window.addEventListener('resize', () => draw());
   window.addEventListener('beforeunload', () => {
     if (S.outputActive) stopOutput();
     // closing the app window is how the studio is quit, so a debounced save must not be lost
-    if (S.saveTimer && P() && S.name) {
+    // (never a song under review, nor the party's: save() keeps those elsewhere, and here they became shows with no song)
+    if (S.saveTimer && P() && S.name && !S.review && !partyEdit()) {
       clearTimeout(S.saveTimer); S.saveTimer = null;
       try {
         navigator.sendBeacon(`/api/projects/${encodeURIComponent(S.name)}`,
@@ -4233,6 +4251,6 @@
     }
     busy(null);
   }
-  window.Studio = { S, P, $, esc, niceName, openRooms, openBulbs, openNamed, reviewStart, modelsReady, startPartyLights, sectionsSig, dropsOf, clipSig, crossfadeLights, setCover, autoBuild, addMoments, addFlavor, withBuildups, showStyle, buildSection, newProject, migrateProject, renderFrame,
+  window.Studio = { S, P, $, esc, niceName, openRooms, openBulbs, openNamed, reviewStart, modelsReady, flushSave, partyEdit, startPartyLights, sectionsSig, dropsOf, clipSig, crossfadeLights, setCover, autoBuild, addMoments, addFlavor, withBuildups, showStyle, buildSection, newProject, migrateProject, renderFrame,
     fullBrightness, draw, inspector, zoomFit, renderLights, toast, timeToBeat, beatToTime, stopOutput, updateTransport, refreshRecent, tidySections, pickLook, freshenSaved, partyLights };
 })();

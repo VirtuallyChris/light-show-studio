@@ -390,8 +390,8 @@ class FetchAhead:
             else:
                 self.waiting.extend(new)
             self.lock.notify_all()
-        if new:
-            self._start()
+        if self.waiting or self.ready:
+            self._start()                                 # (also what waited already: its worker may have gone to rest)
         return len(new)
 
     def mismatched(self, track) -> None:
@@ -444,11 +444,16 @@ class FetchAhead:
 
     # -- the two workers ------------------------------------------------------------------------------
     def _start(self) -> None:
-        if any(t.is_alive() for t in self.threads):
+        with self.lock:                                       # (each on its own: with one gone and the other busy, nothing downloaded any more)
+            old = list(self.threads) if len(self.threads) == 2 else [None, None]
+            new = [None if t is not None and t.is_alive() else threading.Thread(target=fn, daemon=True)
+                   for t, fn in zip(old, (self._downloads, self._analyses))]
+            self.threads = [n or t for n, t in zip(new, old)]
+            for t in new:
+                if t is not None:
+                    t.start()
+        if not all(new):
             return
-        self.threads = [threading.Thread(target=self._downloads, daemon=True), threading.Thread(target=self._analyses, daemon=True)]
-        for t in self.threads:
-            t.start()
         if self.analyze is _analyze and ANALYSER.available():          # the analysis process and its models, loading now
             threading.Thread(target=ANALYSER.warm, daemon=True).start()
 
@@ -462,7 +467,9 @@ class FetchAhead:
             with self.lock:
                 # never more than two copies on disk, except the song playing now: it goes at once
                 while not self.waiting or (len(self.ready) >= 2 and self.waiting[0].id != self.now):
-                    if not self.lock.wait(timeout=600):
+                    # (ten minutes with nothing to do, not ten minutes with two copies waiting their turn)
+                    if not self.lock.wait(timeout=600) and not self.waiting:
+                        self.threads = [None if t is threading.current_thread() else t for t in self.threads]
                         return
                 track = self.waiting.popleft()
                 if not self._wanted_now(track):
@@ -497,7 +504,7 @@ class FetchAhead:
                         spent["conversion"] += self.clock() - t
                 # YouTube Music's own song first (the album recording, matched by artist, name and length),
                 # then spotDL's pick, then a search of YouTube itself
-                music = pick_ytmusic(track, self.search_music(track))
+                music = pick_ytmusic(track, self._look(self.search_music, track))
                 spent["search"] = self.clock() - t_dl
                 if music:
                     try:
@@ -519,7 +526,7 @@ class FetchAhead:
                     # spotDL's pick is missing or another version (a music video, a lyric video with an intro):
                     # YouTube is searched for the very recording, by its length, its title and its channel
                     t = self.clock()
-                    url = pick_alternative(track, self.search(track))
+                    url = pick_alternative(track, self._look(self.search, track))
                     spent["search"] += self.clock() - t
                     if url is None:
                         raise ValueError(why or "no copy found")
@@ -570,6 +577,14 @@ class FetchAhead:
         except OSError as e:
             self.log(f"[learn ahead] {track.label}: the copy could not be kept ({e})")
             return False
+
+    def _look(self, search, track) -> list[dict]:
+        """A search that took too long found nothing: the next place is tried (it gave the whole song up)."""
+        try:
+            return search(track)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"[learn ahead] {track.label}: a search did not answer ({type(e).__name__})")
+            return []
 
     def _fetch(self, get):
         """A download, tried again at once (a few seconds apart) when YouTube refuses it (HTTP 403)."""
@@ -622,7 +637,8 @@ class FetchAhead:
         while True:
             with self.lock:
                 while not self.ready:
-                    if not self.lock.wait(timeout=600):
+                    if not self.lock.wait(timeout=600) and not self.waiting and self.busy["download"] is None:
+                        self.threads = [None if t is threading.current_thread() else t for t in self.threads]
                         return
                 # the song that plays soonest of those downloaded (the queue may have changed since)
                 rank = lambda x: self.order.index(x[0].id) if x[0].id in self.order else len(self.order)

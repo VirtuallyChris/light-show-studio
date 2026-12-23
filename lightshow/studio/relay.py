@@ -59,6 +59,7 @@ class Relay:
         self.capacity = int(capacity_s * sr)
         self.buf = np.zeros((self.capacity, channels), dtype=np.int16)
         self.written = 0                       # frames captured so far (absolute index of the next frame)
+        self.loud = 0                          # one past the last frame that was not silence (see settled)
         self.cond = threading.Condition()
         self.last_write_at = clock()
         self.closed = False
@@ -225,6 +226,19 @@ class Relay:
         """How far the streams may read (caller holds the lock)."""
         return self.written if self.held_from is None else min(self.written, self.held_from)
 
+    TAIL_QUIET = 40           # (as trim_tail_silence: below this a frame is silence)
+    TAIL_HOLD_S = 3.0         # silence this long at the newest end is the song's own; shorter, it may be a pause
+
+    def settled(self) -> int:
+        """How far a speaker reading ahead may go (caller holds the lock): not into silence at the newest end until
+        music follows it. Spotify stops a second or so before it says it is paused, and a speaker that already had
+        that silence kept it: a hole in the room's song, every later moment of it that much later than its show
+        (2026-12-22: 0.7 s in Whiplash!, 0.9 s in Little Secrets, both then "no longer match"). Held back, it is
+        trimmed when the pause is known (trim_tail_silence)."""
+        end = self.readable()
+        loud = min(self.loud, self.written)
+        return min(end, loud) if self.written - loud <= self.TAIL_HOLD_S * self.sr else end
+
     def _mono(self, f0: int, f1: int) -> np.ndarray:
         return self._slice(f0, f1).astype(np.float64).mean(axis=1)
 
@@ -302,6 +316,9 @@ class Relay:
         self.buf[i:i + first] = frames[:first]
         if first < n:
             self.buf[:n - first] = frames[first:]
+        heard = np.nonzero(np.abs(frames.astype(np.int32)).max(axis=1) > self.TAIL_QUIET)[0]
+        # (the head may have been taken back, a pause trimmed or mended: what was there is gone)
+        self.loud = self.written + int(heard[-1]) + 1 if len(heard) else min(self.loud, self.written)
         self.written += n
 
     def open_stream(self, start_time: float, pace: bool = True) -> "RelayStream":
@@ -448,12 +465,15 @@ class RelayStream:
                 return self._silence(n)
             if self.cursor < r.written - r.capacity:          # fell out of the buffer: jump to what is left
                 self.cursor = r.written - r.capacity
-            avail = r.readable() - self.cursor
+            newest = r.settled if self.pace else r.readable     # (a speaker reads right up to the newest music)
+            avail = newest() - self.cursor
             if avail <= 0:
                 r.cond.wait(timeout)
-                avail = r.readable() - self.cursor
+                avail = newest() - self.cursor
                 if avail <= 0 and self.pace and (self.paused_at is not None or self.sent > self.elapsed() * r.sr):
                     return None                                 # ahead of real time: the speaker has plenty, wait
+                if avail <= 0:                                  # due now: silence held back is played after all
+                    avail = r.readable() - self.cursor
                 if avail <= 0:                                  # nothing new and the speaker is due: keep it fed
                     n = min(max_frames, int(0.1 * r.sr))
                     self._note(-1, n)

@@ -371,6 +371,17 @@ class HueStream:
         self.seq = (self.seq + 1) & 0xFF
         return stream_packet(self.area_id, self.seq, [(ch, *rgb) for ch, rgb in chans])
 
+    CHECK_S = 5.0
+
+    def _look(self, ended: threading.Event) -> None:
+        """Asks the bridge if the area still streams (another app can take it, or the bridge restart, without a word)."""
+        try:
+            area = self.api.resource("entertainment_configuration", self.area_id)
+            if area and area[0].get("status") == "inactive":
+                ended.set()
+        except Exception:  # noqa: BLE001 - not answering right now: asked again
+            pass
+
     def _run(self) -> None:
         while True:
             with self.lock:
@@ -384,7 +395,13 @@ class HueStream:
                 log(f"{self.api.ip}: streaming")
                 gap = 1.0 / self.rate
                 nxt = time.monotonic()
+                ended, look = threading.Event(), nxt + self.CHECK_S
                 while self.wanted and not self._idle():
+                    if ended.is_set():
+                        raise ConnectionError("the bridge no longer streams the area")
+                    if nxt > look:                  # (on its own thread: the colors never wait for the answer)
+                        look = nxt + self.CHECK_S
+                        threading.Thread(target=self._look, args=(ended,), daemon=True).start()
                     conn.send(self.packet())
                     self.sent += 1
                     nxt += gap
@@ -762,6 +779,10 @@ class HueManager:
                 d.channels, d.light_id, d.mode = L["channels"], L["light_id"], L["mode"]
                 d.stream, d.rest, d.online = stream, rest, True
                 seen.add(L["key"])
+                for key, old in list(self.devices_by_key.items()):      # (the bridge has a new address: the same light under its old one)
+                    if key != L["key"] and old.device_id == d.device_id and address(key) != ip:
+                        old.online = False
+                        del self.devices_by_key[key]
             for key, d in self.devices_by_key.items():
                 if address(key) == ip and key not in seen:
                     d.online = False                 # left the area: kept (a show may hold it), marked offline

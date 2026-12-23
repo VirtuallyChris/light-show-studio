@@ -95,8 +95,12 @@ def to_frames(raw: bytes, channels_in: int, channels: int) -> np.ndarray:
     return np.repeat(x[:, :1], channels, axis=1)
 
 
+QUIET_S = 4.0                                    # no sound data at all for this long: the tap has died (silence still comes as data)
+
+
 def read_tap(command: list[str], sr: int, channels: int, stop, restart=lambda: False):
-    """Runs the helper until it ends, `stop()` or `restart()`, giving int16 frames at `sr` as they come."""
+    """Runs the helper until it ends, `stop()` or `restart()`, giving int16 frames at `sr` as they come. Also until nothing
+    has come for a while: a tap is clocked by the default output, and one that is unplugged or switched ends it silently."""
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     fd = proc.stdout.fileno()
     try:
@@ -115,8 +119,8 @@ def read_tap(command: list[str], sr: int, channels: int, stop, restart=lambda: F
         rate, ch = int(info["rate"]), int(info["channels"])
         size = ch * 4
         resampler = Resampler(rate, sr)
-        ended = False
-        while not ended and not stop() and not restart():
+        ended, got = False, time.monotonic()
+        while not ended and not stop() and not restart() and time.monotonic() - got < QUIET_S:
             usable = len(spare) // size * size           # (first, whatever came with the first line)
             if usable:
                 frames = resampler.feed(to_frames(spare[:usable], ch, channels))
@@ -125,6 +129,7 @@ def read_tap(command: list[str], sr: int, channels: int, stop, restart=lambda: F
                     yield (np.clip(frames, -1, 1) * 32767).astype(np.int16)
             if select.select([fd], [], [], 0.25)[0]:
                 chunk = os.read(fd, 65536)
+                got = time.monotonic()
                 spare += chunk
                 ended = not chunk
         usable = len(spare) // size * size               # (what it sent just before it ended)

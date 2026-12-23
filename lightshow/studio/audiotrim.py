@@ -80,6 +80,20 @@ def _wav_data_chunk(path: str) -> tuple[int, int, int] | None:
                 fh.seek(size + (size & 1), os.SEEK_CUR)
 
 
+def _wav_frame(path: str) -> int:
+    """Bytes in one moment of a WAV, all its channels (6 for 24-bit stereo, 4 for 16-bit)."""
+    with open(path, "rb") as fh:
+        fh.seek(12)
+        while True:
+            head = fh.read(8)
+            if len(head) < 8:
+                return 4
+            cid, size = head[:4], struct.unpack("<I", head[4:])[0]
+            if cid == b"fmt ":
+                return struct.unpack("<H", fh.read(size)[12:14])[0] or 4
+            fh.seek(size + (size & 1), os.SEEK_CUR)
+
+
 def slice_at(path: str, start: float) -> tuple[int, float]:
     """Byte offset to start streaming from, and the time that byte truly represents.
 
@@ -108,7 +122,7 @@ def slice_at(path: str, start: float) -> tuple[int, float]:
             return 0, 0.0
         first, byte_rate, size = info
         off = min(size, int(start * byte_rate))
-        off -= off % 4                                     # keep sample frames intact
+        off -= off % _wav_frame(path)                      # whole moments (a 24-bit file cut elsewhere is loud noise)
         return first + off, off / byte_rate
     return 0, 0.0
 

@@ -910,7 +910,7 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
   // settings: which lights and speakers stand in each room
   let roomsDoc = null;
   async function saveRooms(rooms) {
-    try { roomsDoc = await (await fetch('/api/rooms?devices=1', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rooms }) })).json(); } catch (e) { /* shown below */ }
+    try { roomsDoc = await (await fetch('/api/rooms?devices=1', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rooms, was: roomsDoc && roomsDoc.rooms }) })).json(); } catch (e) { /* shown below */ }
     renderRoomEdit(); poll(); volShown = '';
   }
   async function loadRoomEdit() {

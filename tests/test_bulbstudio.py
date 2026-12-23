@@ -433,10 +433,23 @@ class CloudBulbTest(unittest.TestCase):
         b.begin()
         usage.exhausted = True
         client.fail = CloudError("Govee's daily limit is used up")
+        usage.day = time.strftime("%Y-%m-%d")
         b.apply((1, 2, 3))
-        b.thread.join(timeout=3)
-        self.assertFalse(b.thread.is_alive())
+        until = time.monotonic() + 3
+        while not b.error and time.monotonic() < until:
+            time.sleep(0.02)
         self.assertIn("daily limit", b.error)
+        client.fail, tries = None, len(client.sent) if hasattr(client, "sent") else 0
+        time.sleep(1.3)
+        self.assertNotEqual(b.color, (1, 2, 3))
+        usage.day = "2000-01-01"                   # the next day: it carries on by itself
+        with b.cv:
+            b.cv.notify_all()
+        until = time.monotonic() + 5
+        while b.color != (1, 2, 3) and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertEqual(b.color, (1, 2, 3))
+        usage.day, usage.exhausted = time.strftime("%Y-%m-%d"), True
         b.end()                                    # and spends nothing on putting the bulb back
 
     def test_usage_resets_each_day(self):

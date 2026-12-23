@@ -75,6 +75,11 @@ measured delays, your Spotify sign-in, the add-ons' settings. Other settings you
 may set there: `party_opener` (a saved show the party opens with when it is not
 learning ahead) and `party_hidden_output` (see **The party**).
 
+The studio takes changes only from its own pages, so another website open in a
+browser at home cannot stop the party or drive the lights. If you open it under a
+name of your own (through a proxy, say), list that name in `config.json`:
+`"allowed_hosts": ["lights.example.com"]`.
+
 ### Philips Hue
 
 Hue lights play alongside the Govee lights, streamed in real time through the
@@ -691,7 +696,8 @@ while a moment is running is noted, not run. The connection is checked every min
 and made again if the doorbell drops off the Wi-Fi; the card shows whether it is
 listening, when it last rang, or why it cannot reach it. The settings are kept
 in config.json (`doorbell`), the password included (it is never sent back to a
-page). A test copy of the studio (`--no-lights`) never connects to the doorbell.
+page). Change the address and the password is asked for again: it is only ever
+sent to the doorbell it was typed for. A test copy of the studio (`--no-lights`) never connects to the doorbell.
 
 ## Rooms
 

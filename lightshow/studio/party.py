@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import unicodedata
@@ -45,17 +46,33 @@ N_BANDS = 12
 
 
 def _load_json(path: str, default=None):
-    """A JSON file's contents, or default when it is missing or broken."""
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
+    """A JSON file's contents, or default when it is missing. One that cannot be read right now (a virus scan or a backup
+    has it) is tried again, and then raises: taken for empty, the next save wrote over every review, link or fix in it.
+    A broken one is kept beside itself first."""
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return default
+        except ValueError:
+            try:
+                kept = f"{path}.damaged-{int(os.path.getmtime(path))}"
+                if not os.path.exists(kept):
+                    shutil.copy2(path, kept)
+                    print(f"[files] {os.path.basename(path)} could not be read; it is kept as {os.path.basename(kept)}")
+            except OSError:
+                pass
+            return default
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 def _save_json(path: str, doc, indent: int | None = None) -> None:
     """Written to a temporary file and moved into place: never half a file."""
-    tmp = path + ".tmp"
+    tmp = f"{path}.{threading.get_ident()}.tmp"        # (each thread its own: two at once wrote into the same one)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=indent)
     for wait in (0.05, 0.1, 0.2, 0.4, None):
@@ -166,7 +183,14 @@ class PartyLibrary:
             return 0.0
         key = (path, st.st_size, st.st_mtime)
         if key not in self._durations:
-            self._durations[key] = audiotrim.total_duration(path)
+            n = audiotrim.total_duration(path)
+            if not n:                                      # (a FLAC, which every show made from a party song is)
+                try:
+                    import soundfile
+                    n = float(soundfile.info(path).duration)
+                except Exception:  # noqa: BLE001 - not known: matched by its name
+                    n = 0.0
+            self._durations[key] = n
         return self._durations[key]
 
     def links(self) -> dict:
@@ -266,8 +290,11 @@ class PartyLibrary:
             if not title <= p["words"]:
                 continue
             by_artist = bool(artist_words & p["words"])
-            by_length = p["duration"] > 0 and abs(p["duration"] - track.duration) <= 4.0
-            if by_artist or by_length:
+            off = abs(p["duration"] - track.duration) if p["duration"] > 0 and track.duration > 0 else None
+            by_length = off is not None and off <= 4.0
+            if off is not None and off > 20.0:
+                continue                                   # another song with these words in its name ("Kiss", "One Kiss"), or another
+            if by_artist or (by_length and title == p["words"]):      # version: that show would run beside this song, not with it
                 score = (by_artist, by_length, -len(p["words"]))
                 if best is None or score > best[0]:
                     best = (score, p["name"])
@@ -298,10 +325,15 @@ class PartyLibrary:
             return None
         if doc.get("version") != _analysis_version():
             return None
-        fixes = self.beat_fixes()
-        shift = fixes.get(track_id)
-        if shift is None:                                       # a twin's fix, when the copies are the same audio
-            shift = next((fixes[t] for t, off in self.twins(track_id) if t in fixes and abs(off) < 0.05), None)
+        if doc.get("twin_of") and not doc.get("as_heard"):      # adopted before 0.1.28: its beats may hold the twin's fix already
+            try:
+                with open(self._learned_path(doc["twin_of"]), encoding="utf-8") as fh:
+                    twin = json.load(fh)
+                if twin.get("version") == _analysis_version():
+                    doc["analysis"] = twin["analysis"]
+            except (OSError, ValueError, KeyError):
+                pass
+        shift = self.beat_fix(track_id)
         if shift:
             shift_beats(doc["analysis"], float(shift))
         doc["analysis"]["track_id"] = track_id                  # (the learned labeler finds the song's features by it)
@@ -439,10 +471,20 @@ class PartyLibrary:
     def beat_fixes(self) -> dict:
         return {k: v for k, v in _load_json(self.beat_fixes_path, {}).items() if not k.startswith("_")}
 
+    def beat_fix(self, track_id: str) -> float:
+        """The seconds this song's beats move: its own fix, or a twin's when the copies are the same audio."""
+        fixes = self.beat_fixes()
+        shift = fixes.get(track_id)
+        if shift is None:
+            shift = next((fixes[t] for t, off in self.twins(track_id) if t in fixes and abs(off) < 0.05), None) if fixes else None
+        return float(shift or 0.0)
+
     def set_beat_fix(self, track_id: str, seconds: float) -> None:
         fixes = _load_json(self.beat_fixes_path, {"_about": "Seconds each learned song's beat grid moves (set by ear in the studio's review)."})
         if abs(seconds) < 0.001:
             fixes.pop(track_id, None)
+            if self.beat_fix(track_id):                         # a twin's would move it all the same: none, said outright
+                fixes[track_id] = 0.0
         else:
             fixes[track_id] = round(float(seconds), 4)
         os.makedirs(self.dir, exist_ok=True)
@@ -555,10 +597,14 @@ class PartyLibrary:
         """Learned as its twin: the twin's analysis saved under this id too, at once (no download, no
         listening). Returns the twin's id, or None."""
         tid = self.twin_of(track)
-        doc = self.learned(tid) if tid else None
-        if not doc:
+        if not tid:
             return None
-        _save_json(self._learned_path(track.id), {**doc, "track": track.to_json(), "twin_of": tid})       # (the version stays first)
+        try:                                                    # as it was heard, not as learned() gives it: with the beats
+            with open(self._learned_path(tid), encoding="utf-8") as fh:              # already moved, a fix moved them twice
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        _save_json(self._learned_path(track.id), {**doc, "track": track.to_json(), "twin_of": doc.get("twin_of") or tid, "as_heard": True})       # (the version stays first)
         return tid
 
     def forget_learned(self, track_id: str) -> None:
@@ -690,6 +736,7 @@ ALIGN_PEAK = 0.5
 EARLY_S = 7.0                # a learned song is first lined up this far in (a few seconds before the room hears it)...
 EARLY_PEAK, EARLY_EDGE = 0.8, 0.05   # ...if it matches this clearly; otherwise it waits for the usual 14 s
 VERIFY_EVERY_S = 20.0        # a song learned from a copy is checked again this often while it plays
+VERIFY_REACH_S = 3.0         # a check that missed looks this far either way the next time (a pause can shift a song)
 WIDE_REACH = 10.0            # a copy that does not line up near Spotify's start is searched this far either way (a
                              # video's intro, a few seconds more silence) before it is given up on, from 30 s in
 MISMATCH_PEAK = ALIGN_PEAK   # a song learned from a copy that matches this badly is not the recording Spotify plays
@@ -743,6 +790,10 @@ class VirtualOutput:
         self.stream, self.started_at, self.paused_at, self.held = stream, self.clock(), None, 0.0
         self.starts += 1
 
+    @property
+    def is_paused(self) -> bool:
+        return self.paused_at is not None
+
     def position(self) -> float:
         end = self.paused_at if self.paused_at is not None else self.clock()
         return max(0.0, end - self.started_at - self.held)
@@ -780,6 +831,11 @@ class CastOutput:
         self.cast, self.stream_url, self._offset = cast, stream_url, offset_s
         self.stream: RelayStream | None = None
         self.sid = 0
+
+    @property
+    def is_paused(self) -> bool:
+        """Paused by us since its stream began (its clock stands still until resume)."""
+        return self.stream is not None and getattr(self.stream, "paused_at", None) is not None
 
     @property
     def name(self) -> str:
@@ -858,6 +914,7 @@ class PartyTrack:
     verified_at: float = 0.0            # capture time its copy was last checked against what plays
     narrow_failed: bool = False         # its copy did not line up near Spotify's start: searched further
     verify_misses: int = 0              # checks in a row that did not match its copy (two make a mismatch)
+    unsure: bool = False                # it was said that it does not match its copy (once is enough)
     genre_problem: str = ""             # why its genre could not be heard (kept with what is learned of it)
     heard_from: float | None = None     # after a seek: the capture time this stretch of the song begins at (its
                                         # start is still where 0:00 would have been; nothing before is this)
@@ -941,6 +998,7 @@ class PartyEngine:
         self._delay_said: tuple | None = None          # (which stream, the delay last said for it)
         self._heard_at: float | None = None            # the capture time the speakers were last known to be playing
         self._duck_fresh = False                       # the music turned down or up while paused: a fresh stream on resume
+        self._genres_of: dict = {}                     # track id -> its artists' genres, the latest song only (_prepare)
         self._prep: dict = {}                          # the song about to begin, loaded ahead (_prepare)
         self.error = ""
         self.auto_start = True            # begin streaming by itself once the buffer reaches the target
@@ -1061,7 +1119,8 @@ class PartyEngine:
                 if self.streaming and not self.show_moment_in_stream:
                     self._resume_output()
                 self.show_moment_in_stream = False
-                head = self.relay.capture_time
+                # (head stays as Spotify answered: read again here, a new song picked during the pause began as much
+                # too late as the speakers took to answer the resume)
 
             est_start = head - np_.progress - self.cfg.capture_latency
             cur = self.current
@@ -1099,6 +1158,8 @@ class PartyEngine:
         jt.analysis, jt.genre, jt.version, jt.horizon, jt.ref, jt.saved = cur.analysis, cur.genre, cur.version + 1, cur.horizon, cur.ref, True
         self.tracks.append(jt)
         del self.tracks[:-40]
+        # (sought back from its last seconds, the next song's level was already set where this one was due to end)
+        self.relay.set_level(at, self._level_for(cur.track.id)[0])
         self.say(f"seek in {cur.track.name}: its show carries on from {head - est_start:.0f}s")
         if self.cfg.skip_jumps:
             self._flush(jt)
@@ -1106,6 +1167,13 @@ class PartyEngine:
     def _prepare(self, track: Track) -> None:
         """A song about to begin: its learned analysis loaded and settled now, outside the lock (_begin_track takes it).
         Only the latest is kept."""
+        if track.id not in self._genres_of:              # (asked here, not in _begin_track: up to 24 s of a slow Spotify under the lock)
+            self._genres_of.clear()
+            self._genres_of[track.id] = []
+            try:
+                self._genres_of[track.id] = list(getattr(self.spotify, "artist_genres", lambda t: [])(track))
+            except Exception:  # noqa: BLE001 - genres are a hint; the party goes on without them
+                pass
         prep = self._prep
         if track.id in prep or self.library.match_project(track):
             return
@@ -1148,10 +1216,7 @@ class PartyEngine:
         # whole song from the wrong place, and a first listen was saved shifted by however far in
         # the song already was (Ego: 15.7 s, lights that far ahead every time it came back).
         jt = PartyTrack(track, est_start, kind, project, serial=self.serial)
-        try:
-            jt.spotify_genres = list(getattr(self.spotify, "artist_genres", lambda t: [])(track))
-        except Exception:  # noqa: BLE001 - genres are a hint; the party goes on without them
-            jt.spotify_genres = []
+        jt.spotify_genres = self._genres_of.get(track.id, [])
         if learned:
             jt.source = learned.get("source", "heard")
             jt.analysis = learned["analysis"]
@@ -1241,6 +1306,9 @@ class PartyEngine:
         back, crunching the microphone's recording while the lights faded: they stuttered, the studio lagged."""
         self.no_sync_start = getattr(self.output, "started_at", None)
 
+    ended = False            # stopped for good (stop): nothing may start the speakers again
+    music_back = False       # Spotify still paused, the room playing on after a moment
+
     SPEAKER_LIVE = ("PLAYING", "PAUSED", "BUFFERING")
 
     RESUME_FRESH_S = 15.0    # paused longer than this, the speaker gets a fresh stream on resume, not "play"
@@ -1254,9 +1322,12 @@ class PartyEngine:
         two, nothing skipped), and with it a new sync check (party_service._maybe_auto_sync). A short pause just
         resumes, watched by keep_playing."""
         cast = getattr(self.output, "cast", None)
-        if self.clock() - self._streamed_at < 8.0:
+        if self.ended:
+            return
+        if self.clock() - self._streamed_at < 8.0 and not getattr(self.output, "is_paused", False):
             # the speakers were just handed a fresh stream (a moment over, a skip): it is the room's already; no
-            # resume, no watch (one more fresh stream on a speaker still starting was a glitch)
+            # resume, no watch (one more fresh stream on a speaker still starting was a glitch). Paused since it
+            # began, it does need the resume: left out, the room went silent once it had played what it held
             self._speaker_dropped, self._paused_room, self._paused_at, self._resume_watch = False, None, None, None
             return
         paused_for = self.clock() - self._paused_at if self._paused_at is not None else 0.0
@@ -1296,6 +1367,16 @@ class PartyEngine:
             return None
         self._speakers_taken = False
         with self.lock:
+            if self.ended:
+                return None
+            if (cast is not None and self.streaming and self.gate.paused and not self.show_moment_hold and not self.music_back
+                    and self._paused_at is not None and self.clock() - self._paused_at > 4.0
+                    and getattr(cast, "state", "") == "PLAYING" and self.speaker_answering()):
+                try:                                      # (it missed the pause: it did not answer in time)
+                    self.output.pause()
+                except Exception:  # noqa: BLE001 - tried again in a second
+                    return None
+                return "paused the speaker, which had missed it"
             if (cast is not None and self.streaming and self.gate.paused and not self.show_moment_hold and not self._speaker_dropped
                     and self._paused_room is not None and getattr(cast, "state", "") not in self.SPEAKER_LIVE):
                 self._speaker_dropped = True              # paused long enough for the speaker to let go (_resume_output)
@@ -1324,7 +1405,7 @@ class PartyEngine:
             if state == "PAUSED":
                 self._idle_seen = 0
                 try:
-                    cast.resume()
+                    self.output.resume()                      # (its stream's clock too: see CastOutput.pause)
                 except Exception:  # noqa: BLE001 - tried again in a second
                     return None
                 self.say("paused on the speaker: playing on (the party is paused on Spotify)")
@@ -1432,6 +1513,8 @@ class PartyEngine:
     # ------------------------------------------------------------------ start and stop
     def start_streaming(self, from_time: float | None = None) -> None:
         with self.lock:
+            if self.ended:                                   # (stopped while Spotify was being asked: see stop)
+                return
             if from_time is None:
                 first = next((t for t in self.tracks if t.end is None or t.end > self.relay.oldest_time), None)
                 from_time = max(first.start if first else self.relay.capture_time, self.relay.oldest_time)
@@ -1443,7 +1526,10 @@ class PartyEngine:
             self.say(f"speakers started {self.relay.capture_time - from_time:.0f}s behind")
 
     def stop(self) -> None:
+        """The party is over, for good: a pass of the poll still under way (Spotify can take seconds to answer)
+        found it not streaming with music in hand, and started the speakers again after the stop."""
         with self.lock:
+            self.ended = True
             self.streaming = False
             self.output.stop()
 
@@ -1658,10 +1744,13 @@ class PartyEngine:
             head = self.relay.capture_time
         for jt in tracks:                                  # line up known tracks by ear
             if jt.kind != "live" and not jt.aligned:
-                if jt.end is not None and jt.end - jt.start < 14.0:
+                begun = jt.start if jt.heard_from is None else max(jt.start, jt.heard_from)
+                if jt.end is not None and jt.end - begun < EARLY_S:
                     jt.aligned = True                       # gone before there was enough to listen to
                 elif self._align(jt, head):
                     return f"aligned {jt.track.name}"
+                elif jt.end is not None and head >= jt.end:
+                    jt.aligned = True                       # over, and that was all there is of it: not tried again
         for jt in tracks:                                  # finish a first listen that played through
             if jt.kind == "live" and jt.end is not None and not jt.saved and not jt.skipped:
                 return self._finish(jt)
@@ -1766,7 +1855,7 @@ class PartyEngine:
         jt.verified_at = head
         env, fps = jt.ref
         env = np.atleast_2d(env)
-        span, reach = 10.0, 0.5
+        span, reach = 10.0, 0.5 if not jt.verify_misses else VERIFY_REACH_S
         q = head - span - jt.start                           # song time the window opens at
         if q < 0 or q + span > env.shape[1] / fps or (jt.heard_from is not None and head - span - reach < jt.heard_from):
             return None
@@ -1779,9 +1868,10 @@ class PartyEngine:
             jt.verify_misses += 1
             if jt.verify_misses < 2:
                 return None
+            said = jt.unsure
             self._mismatch(jt, peak)
-            return f"{jt.track.name}: no longer matches its copy"
-        jt.verify_misses = 0
+            return None if said else f"{jt.track.name}: no longer matches its copy"
+        jt.verify_misses, jt.unsure = 0, False
         slip = (found - q) - jt.start
         if peak >= ALIGN_PEAK and edge >= ALIGN_EDGE and 0.05 < abs(slip) <= reach:
             with self.lock:
@@ -1799,10 +1889,11 @@ class PartyEngine:
         set aside left it glowing for the rest of the night (Panic Room): there the learned show is kept,
         on Spotify's clock rather than lined up by ear, and the copy is not set aside."""
         if self.cfg.light_live:
-            with self.lock:
-                jt.aligned, jt.ref, jt.verify_misses = True, None, 0
-            self.say(f"{jt.track.name}: Spotify's version does not quite match its copy here (match {peak:.2f}); "
-                     "keeping its show, on Spotify's clock")
+            with self.lock:                              # (still checked now and then: it may well match again further on)
+                jt.aligned, jt.verify_misses, first, jt.unsure = True, 0, not jt.unsure, True
+            if first:
+                self.say(f"{jt.track.name}: Spotify's version does not quite match its copy here (match {peak:.2f}); "
+                         "keeping its show, on Spotify's clock")
             return
         self.library.forget_learned(jt.track.id)
         with self.lock:

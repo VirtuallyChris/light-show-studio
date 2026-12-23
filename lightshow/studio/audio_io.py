@@ -82,8 +82,9 @@ class Ring:
         return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
 
     def close(self) -> None:
+        """Done with. The memory itself goes with the last thread still holding this ring (SharedMemory closes itself):
+        taken away here, a thread just reading it (the position, the level) crashed the whole studio."""
         try:
-            self.shm.close()
             if self.owner:
                 self.shm.unlink()
         except Exception:  # noqa: BLE001
@@ -198,7 +199,7 @@ def _recorder_main(name: str, capacity: int, ch: int, sr: int, device: str | Non
     t.start()
     ring.h[READY] = 1
     t0, margin = time.monotonic(), int(0.25 * sr)
-    orphan, heard = _Orphan(), False
+    orphan, heard, silent, came = _Orphan(), False, False, time.monotonic()
     try:
         while not ring.h[STOP] and not ring.h[FAILED]:
             if orphan():
@@ -207,13 +208,23 @@ def _recorder_main(name: str, capacity: int, ch: int, sr: int, device: str | Non
             time.sleep(0.01)
             with lock:
                 got, q[:] = list(q), []
-            heard = heard or bool(got)
             due = int((time.monotonic() - t0) * sr)
+            if got:
+                came = time.monotonic()
+            if got and (not heard or silent):
+                # Sound again after none at all (an output nothing plays into gives nothing): the timeline is brought level
+                # with the clock, so the whole margin is there for sound that comes late (it went on a quarter second
+                # behind, with none of it left: the first late block was heard as a cut)
+                heard, silent = True, False
+                short = due - sum(len(f) for f in got) - int(ring.h[W])
+                if short > 0:
+                    ring.put(np.zeros((short, ch), dtype=np.int16))
             for frames in got:                          # late audio covering time already filled is dropped
                 extra = int(ring.h[W]) + len(frames) - (due + margin)
                 if extra > 0:
                     frames = frames[min(extra, len(frames)):]
                 ring.put(frames)
+            silent = silent or time.monotonic() - came > 1.0
             behind = due - margin - int(ring.h[W])      # the device gave nothing (silence): keep time
             if behind > 0:
                 ring.put(np.zeros((behind, ch), dtype=np.int16))
@@ -257,11 +268,32 @@ class ProcessCapture:
         self.error: str | None = None
         self.level = 0.0
         self.lost = 0.0                                 # seconds the studio was too busy to collect (should stay 0)
+        self.restarts = 0                               # times the recorder had to be started again
+        self._filled = 0.0                              # (what earlier recorders had filled)
 
-    def start(self) -> None:
+    def _open(self) -> str:
         self.ring = Ring(self.capacity, self.relay.channels)
         self.proc = _spawn(_recorder_main, (self.ring.name, self.capacity, self.relay.channels, self.relay.sr, self.device_name, self.block))
-        self.error = _wait_ready(self.ring, self.proc) or None
+        return _wait_ready(self.ring, self.proc)
+
+    def _reopen(self) -> None:
+        """The recorder died, or its output went away (unplugged, or Windows restarted its sound): a new one. Without it
+        the party went on with nothing to play until it was started again by hand."""
+        old, proc = self.ring, self.proc
+        if self.stop_flag.is_set():
+            return
+        self._filled = self.filled
+        old.h[STOP] = 1
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.kill()
+        self.restarts += 1
+        self.error = self._open() or None
+        old.close()
+        print(f"[capture] the recording stopped and was started again ({self.error or 'recording'})")
+
+    def start(self) -> None:
+        self.error = self._open() or None
         self.stop_flag.clear()
         self.thread = threading.Thread(target=self._collect, daemon=True)
         self.thread.start()
@@ -271,14 +303,14 @@ class ProcessCapture:
         """Seconds of silence recorded in place of sound that came too late: each is heard as a cut."""
         ring = self.ring
         try:
-            return float(ring.h[FILLED]) / self.relay.sr if ring is not None else 0.0
+            return self._filled + (float(ring.h[FILLED]) / self.relay.sr if ring is not None else 0.0)
         except Exception:  # noqa: BLE001 - closing
-            return 0.0
+            return self._filled
 
     def _collect(self) -> None:
         from . import priority
         priority.high_thread()
-        read = 0
+        read, came, wait = 0, time.monotonic(), 1.0
         while not self.stop_flag.is_set():
             time.sleep(0.02)
             ring = self.ring
@@ -288,7 +320,14 @@ class ProcessCapture:
                 self.error = ring.error()
             n = int(ring.h[W]) - read
             if n <= 0:
+                now = time.monotonic()                  # (silence is recorded too: nothing at all means it ended)
+                if (ring.h[FAILED] or not self.proc.is_alive()) and now - came > wait:
+                    self._reopen()
+                    read, came, wait = 0, time.monotonic(), min(30.0, wait * 2)
                 continue
+            if self.level > 0.001:
+                wait = 1.0
+            came = time.monotonic()
             if n > ring.capacity:                       # fell a whole ring behind: skip what was overwritten
                 self.lost += (n - ring.capacity) / self.relay.sr
                 read += n - ring.capacity
@@ -301,17 +340,19 @@ class ProcessCapture:
 
     def stop(self) -> None:
         self.stop_flag.set()
-        if self.ring is not None:
-            self.ring.h[STOP] = 1
+        if self.thread is not None:                     # (first: it may be starting the recorder again, for a moment)
+            self.thread.join(timeout=25)
+        ring, self.ring = self.ring, None
+        if ring is not None:
+            ring.h[STOP] = 1
         if self.proc is not None:
             self.proc.join(timeout=3)
             if self.proc.is_alive():
                 self.proc.kill()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
-        if self.ring is not None:
-            self.ring.close()
-        self.ring = self.proc = self.thread = None
+        self._filled += float(ring.h[FILLED]) / self.relay.sr if ring is not None else 0.0
+        if ring is not None:
+            ring.close()
+        self.proc = self.thread = None
 
 
 class ProcessOutput:
@@ -352,8 +393,8 @@ class ProcessOutput:
         self._close_player()
         self.sr, self.channels, self.capacity = sr, channels, int(8.0 * sr)
         self.ring = Ring(self.capacity, channels)
-        piece = max(1, int(round(sr * self.PIECE_S / (sr // 100)))) * (sr // 100)     # whole 10 ms periods
-        self.proc = _spawn(_player_main, (self.ring.name, self.capacity, channels, sr, self.device_name, piece, self.BUFFER_S))
+        self.piece = max(1, int(round(sr * self.PIECE_S / (sr // 100)))) * (sr // 100)     # whole 10 ms periods
+        self.proc = _spawn(_player_main, (self.ring.name, self.capacity, channels, sr, self.device_name, self.piece, self.BUFFER_S))
         self._error = _wait_ready(self.ring, self.proc)
 
     def start_stream(self, stream) -> None:
@@ -372,7 +413,15 @@ class ProcessOutput:
         priority.high_thread()                          # keeps the player's ring topped up: ahead of analysis
         ring, ch = self.ring, stream.relay.channels
         lead = int(self.LEAD_S * self.sr)
+        wait = 0.0
         while not self.stop_flag.is_set():
+            if ring.h[FAILED] or not self.proc.is_alive():
+                if self.stop_flag.wait(wait):
+                    break
+                wait = min(30.0, max(1.0, wait * 2))
+                self._replace_player()
+                ring = self.ring
+                continue
             if ring.h[PAUSED] or int(ring.h[W]) - int(ring.h[R]) >= lead:
                 time.sleep(0.02)
                 continue
@@ -383,13 +432,38 @@ class ProcessOutput:
                 break
             ring.put(np.frombuffer(data, dtype=np.int16).reshape(-1, ch))
 
+    def _replace_player(self) -> None:
+        """The player process died, or its output went away (headphones unplugged): a new one goes on from the very
+        sample the old one had come to. Without it the room stayed silent until the party was started again."""
+        old, proc = self.ring, self.proc
+        old.h[STOP] = 1
+        if proc.is_alive():
+            proc.join(timeout=2)
+            if proc.is_alive():
+                proc.kill()
+        at = max(int(old.h[R]), int(old.h[SKIP]))
+        left = old.get(at, max(0, min(int(old.h[W]) - at, self.capacity)))
+        ring = Ring(self.capacity, self.channels)
+        ring.put(left)
+        ring.h[PAUSED] = int(old.h[PAUSED])
+        proc = _spawn(_player_main, (ring.name, self.capacity, self.channels, self.sr, self.device_name, self.piece, self.BUFFER_S))
+        self._error = _wait_ready(ring, proc)
+        self.base, self.ring, self.proc = self.base - at, ring, proc
+        old.close()
+        print(f"[output] the player stopped and was started again ({self._error or 'playing'})")
+
     def position(self) -> float:
-        if self.ring is None:
+        ring = self.ring
+        if ring is None:
             return 0.0
-        return max(0, int(self.ring.h[R]) - self.base) / self.sr
+        return max(0, int(ring.h[R]) - self.base) / self.sr
 
     def pump(self) -> None:
         pass
+
+    @property
+    def is_paused(self) -> bool:
+        return self.ring is not None and bool(self.ring.h[PAUSED])
 
     def pause(self) -> None:
         if self.ring is not None:
@@ -404,7 +478,7 @@ class ProcessOutput:
         if self.stream is not None:
             self.stream.close()
         if self.thread is not None and self.thread is not threading.current_thread():
-            self.thread.join(timeout=2)
+            self.thread.join(timeout=25)                # (at once, unless it is just starting the player again)
         self.thread = None
 
     def _close_player(self) -> None:

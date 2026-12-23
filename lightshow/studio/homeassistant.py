@@ -97,6 +97,12 @@ class HomeAssistantLink:
         if self.live and self.enabled() and (self.sent or {}).get("controlling"):
             self.tell({"controlling": False, "lights": [], "ids": [], "rooms": [], "heartbeat_s": HEARTBEAT_S})
 
+    def close(self) -> None:
+        """For good: no more ticks first, or the next one said the show still had the lights (they take a few
+        seconds to be handed back) just before the studio was gone."""
+        self.stop_event.set()
+        self.release()
+
     def start(self) -> None:
         if not self.live:
             return

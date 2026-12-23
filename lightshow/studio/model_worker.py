@@ -302,9 +302,9 @@ class ModelHost:
             slot[0].set()
         self.pending.clear()
 
-    def ask(self, model: str, header: dict, payload: bytes = b"", timeout: float = 600.0):
+    def ask(self, model: str, header: dict, payload: bytes = b"", timeout: float = 600.0, start: bool = True):
         """(reply, payload bytes); reply None when the host could not be reached or did not answer in time."""
-        if not self.connect():
+        if not (self.connect() if start else self.sock is not None):
             return None, b""
         with self.lock:
             self.next_id += 1
@@ -327,16 +327,21 @@ class ModelHost:
         no host (not started, or the models are not installed). Never starts one."""
         if self.sock is None:
             return None
-        r, _ = self.ask("host", {"op": "status"}, timeout=2.0)
+        r, _ = self.ask("host", {"op": "status"}, timeout=2.0, start=False)
         return (r or {}).get("models")
 
     def warm_all(self) -> None:
         """Start the host and have it load (and warm up) every model now, side by side with the rest of
         the studio starting: the first song of a party should find them ready."""
-        if not self.connect():
+        kills = KILLS[0]
+        ok = self.connect()
+        if kills != KILLS[0]:                              # the party stopped while it was starting: gone again
+            self.kill()
             return
-        for name in MODEL_NAMES:
-            threading.Thread(target=self.ask, args=(name, {"op": "load"}), kwargs={"timeout": 900.0}, daemon=True).start()
+        if not ok:
+            return
+        for name in MODEL_NAMES:                           # (start=False: one asked just after a stop brought the host back)
+            threading.Thread(target=self.ask, args=(name, {"op": "load"}), kwargs={"timeout": 900.0, "start": False}, daemon=True).start()
 
     def kill(self) -> None:
         with self.lock:

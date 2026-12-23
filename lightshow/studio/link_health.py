@@ -215,7 +215,8 @@ class LinkMonitor:
         threading.Thread(target=self._run, name="link-monitor", daemon=True).start()
 
     def _run(self) -> None:
-        while not self.stop.wait(self.every_s):
+        # (each light asked at least every 1.5 s: with ten or more, too few answers came in to ever speed one up)
+        while not self.stop.wait(min(self.every_s, max(0.05, 1.5 / max(1, len(self.output.devices or []))))):
             try:
                 self.tick()
             except Exception as e:  # noqa: BLE001 - one bad tick must not end the monitor (the lights' rates)

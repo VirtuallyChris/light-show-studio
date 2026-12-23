@@ -35,11 +35,8 @@ def _safe(track_id: str) -> str:
 
 
 def _read_json(path: str) -> dict:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return {}
+    from .party import _load_json
+    return _load_json(path, {})
 
 
 def _entries(path: str) -> dict:
@@ -49,10 +46,8 @@ def _entries(path: str) -> dict:
 
 def _write_json(path: str, doc: dict) -> None:
     """Written whole, through a temporary file."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=1)
-    os.replace(tmp, path)
+    from .party import _save_json
+    _save_json(path, doc, indent=1)
 
 
 def _track(track_id: str, t: dict) -> Track:
@@ -193,7 +188,18 @@ class Review:
             out.append({"id": tid, "label": track.label, "show": self.library.match_project(track), "reviewed": bool(truth.get(tid)),
                         "twins": self._twins(tid, idx)})
         keep = self._once(sorted(out, key=lambda s: (not s["show"], not s["reviewed"], s["id"])))
-        return sorted(({k: s[k] for k in ("id", "label", "show")} for s in keep), key=lambda s: s["label"].lower())
+        return sorted(({k: s[k] for k in ("id", "label", "show", "reviewed")} for s in keep), key=lambda s: s["label"].lower())
+
+    def _same_song(self, show: str, track_id: str) -> bool:
+        """Is this saved show made on this track's own copy (or has it no song yet)?"""
+        pdir = os.path.join(self.library.shows_dir, show)
+        song = next((f for f in os.listdir(pdir) if f.startswith("song.")), None)
+        if song is None:
+            return not os.path.isfile(os.path.join(pdir, "project.json"))
+        try:
+            return os.path.getsize(os.path.join(pdir, song)) == os.path.getsize(self.copy_path(track_id))
+        except OSError:
+            return False
 
     def make_custom(self, track_id: str, project: dict) -> str:
         """A party song edited by hand becomes a show of its own: shows/<Artist - Title>/ with the song's kept copy
@@ -203,6 +209,11 @@ class Review:
             raise ValueError("That song is not learned, or its copy is gone.")
         label = _track(track_id, t).label
         name = re.sub(r"[^\w\- .()]+", "_", label).strip(" .")[:80] or "untitled"          # (server.safe_name)
+        name = name.lstrip("_ .") or "untitled"
+        mine = self.library.links().get(track_id)
+        first, n = name, 2                                    # (another recording of that name keeps its own show)
+        while os.path.isdir(os.path.join(self.library.shows_dir, name)) and mine != name and not self._same_song(name, track_id):
+            name, n = f"{first[:75]} ({n})", n + 1
         if self.read_only:
             return name
         pdir = os.path.join(self.library.shows_dir, name)
@@ -267,12 +278,14 @@ class Review:
         if beat_shift and abs(beat_shift) < 2.0:
             entry["beat_shift"] = round(float(beat_shift), 4)
         old = self.truth().get(track_id) or {}
+        if by and old.get("sections") and not old.get("by"):
+            return old                                    # the user has reviewed it: theirs stays
         if ok and not beat_shift and old.get("sections") == secs and old.get("by") == by:
             return old                                    # reviewed before and left as it was: kept as it was ("corrected" stays)
         if self.read_only:
             return entry
         if beat_shift and abs(beat_shift) < 2.0:
-            self.library.set_beat_fix(track_id, float(self.library.beat_fixes().get(track_id) or 0.0) + float(beat_shift))
+            self.library.set_beat_fix(track_id, self.library.beat_fix(track_id) + float(beat_shift))
         with self.lock:
             truth = self.truth()
             truth.setdefault("_about", "Sections the user set by ear (review mode in the studio): the section labeler "

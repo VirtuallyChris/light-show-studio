@@ -22,6 +22,12 @@ class FakeLibrary:
         if copy:
             open(os.path.join(self.dir, "copies", tid + ".flac"), "wb").close()
 
+    def links(self):
+        return {}
+
+    def beat_fix(self, track_id):
+        return float(self.beat_fixes().get(track_id) or 0.0)
+
     def match_project(self, track):
         return track.name if track.name in self.shows else None
 

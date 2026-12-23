@@ -388,9 +388,12 @@ def song_bars(lib, tid: str, user: dict | None = None) -> dict | None:
     key = _cache_key(lib, tid)
     out = None
     if os.path.exists(path):
-        z = np.load(path)
-        if "key" in z.files and str(z["key"]) == key:
-            out = {k: z[k] for k in z.files if k != "key"}
+        try:
+            with np.load(path) as z:
+                if "key" in z.files and str(z["key"]) == key:
+                    out = {k: z[k] for k in z.files if k != "key"}
+        except Exception:  # noqa: BLE001 - damaged (one such file ended every retraining): built again
+            out = None
     if out is None:
         doc = lib.learned(tid)
         if not doc:
@@ -405,7 +408,12 @@ def song_bars(lib, tid: str, user: dict | None = None) -> dict | None:
             return None
         out = {**f, "name": np.array(doc["track"]["name"])}
         os.makedirs(CACHE, exist_ok=True)
-        np.savez_compressed(path, **out, key=np.array(key))
+        tmp = f"{path}.{os.getpid()}.tmp.npz"
+        np.savez_compressed(tmp, **out, key=np.array(key))
+        try:
+            os.replace(tmp, path)
+        except OSError:                                        # (in use: built again next time)
+            pass
     t = (user if user is not None else truth(lib.dir)).get(tid)
     out["y"] = np.array([TYPES.index(_label_at(t["sections"], 0.5 * (b0 + b1))) if t and _label_at(t["sections"], 0.5 * (b0 + b1)) in TYPES
                          else -1 for b0, b1 in out["spans"]])
