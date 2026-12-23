@@ -79,5 +79,36 @@ class TestStaleStatus(unittest.TestCase):
         self.assertEqual(cm.last_time, 3.0)
 
 
+class TestLateReports(unittest.TestCase):
+    """A speaker's position came up to 3.6 s late, differently each second (2026-12-22): the lights, the delay and the
+    old catch-up all followed it."""
+
+    def _play(self, reports):
+        """reports: (when it arrives, position, state) -> the position the studio believes right after each."""
+        from unittest import mock
+        cm, now, out = CastManager(None), [1000.0], []
+        cm.media_url = "u"
+        with mock.patch("lightshow.studio.cast.time.monotonic", lambda: now[0]):
+            for t, pos, state in reports:
+                now[0] = 1000.0 + t
+                cm.new_media_status(SimpleNamespace(player_state=state, current_time=pos, content_id="u", duration=None))
+                out.append(round(cm.status()["position"], 3))
+        return out
+
+    def test_a_late_report_does_not_move_the_music(self):
+        late = [0.0, 1.9, 0.4, 3.0, 2.1, 0.2, 3.1, 1.6]
+        got = self._play([(10 + i, 10 + i - d, "PLAYING") for i, d in enumerate(late)])
+        self.assertEqual(got, [10.0 + i for i in range(len(late))])
+
+    def test_a_real_stall_shows_at_once_when_said_and_within_seconds_when_not(self):
+        got = self._play([(10, 10, "PLAYING"), (11, 11, "BUFFERING"), (14, 11, "PLAYING")])
+        self.assertEqual(got[-1], 11)
+        got = self._play([(t, t, "PLAYING") for t in range(5)] + [(t, t - 2, "PLAYING") for t in range(5, 16)])
+        self.assertEqual(got[-1], 13)
+
+    def test_moved_back_on_a_phone_is_followed_at_once(self):
+        self.assertEqual(self._play([(60, 60, "PLAYING"), (61, 20, "PLAYING")])[-1], 20)
+
+
 if __name__ == "__main__":
     unittest.main()

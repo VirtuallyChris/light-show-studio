@@ -328,6 +328,7 @@ class RelayStream:
     def __init__(self, relay: Relay, start_time: float, pace: bool = True):
         self.relay, self.pace = relay, pace
         self.cursor = max(int(start_time * relay.sr), relay.written - relay.capacity, 0)
+        self.opened_behind = (relay.written - self.cursor) / relay.sr
         self.sent = 0                                   # stream frames handed out
         self.segments: list[list[int]] = []             # [stream_frame, capture_frame or -1 for silence, length]
         self.gaps: list[list[int]] = []                 # [at_capture_frame, silence_frames_left]
@@ -335,7 +336,24 @@ class RelayStream:
         self.cut: dict | None = None                    # a moment's song played into the stream first (see insert)
         self.lev = relay.level_at(self.cursor)          # the song level being applied (glides to a new song's)
         self.started_at = relay.clock()
+        self.paused_at: float | None = None             # the speaker is paused since (its clock stands still)
         self.closed = False
+
+    def pause(self) -> None:
+        """The speaker is paused: nothing falls due until it plays on. It goes on downloading, and with the clock
+        running it was given silence once Spotify had nothing new, heard a few seconds after the music came back:
+        an 8 s pause cut a 2 s hole in the song, and the next pause went in whole (2026-12-22)."""
+        if self.paused_at is None:
+            self.paused_at = self.relay.clock()
+
+    def resume(self) -> None:
+        if self.paused_at is not None:
+            self.started_at += self.relay.clock() - self.paused_at
+            self.paused_at = None
+
+    def elapsed(self) -> float:
+        """Seconds the speaker has had to play in, its pauses left out."""
+        return (self.relay.clock() if self.paused_at is None else self.paused_at) - self.started_at
 
     def header(self) -> bytes:
         return wav_stream_header(self.relay.sr, self.relay.channels)
@@ -412,7 +430,7 @@ class RelayStream:
         if self.closed or r.closed:
             return b""
         if self.pace:   # a speaker fills its buffer as fast as the network allows; hold it near real time
-            allowed = int((r.clock() - self.started_at + self.BURST_S) * r.sr) - self.sent
+            allowed = int((self.elapsed() + self.BURST_S) * r.sr) - self.sent
             if allowed <= 0:
                 time.sleep(min(timeout, 0.05))
                 return None
@@ -434,7 +452,7 @@ class RelayStream:
             if avail <= 0:
                 r.cond.wait(timeout)
                 avail = r.readable() - self.cursor
-                if avail <= 0 and self.pace and self.sent > (r.clock() - self.started_at) * r.sr:
+                if avail <= 0 and self.pace and (self.paused_at is not None or self.sent > self.elapsed() * r.sr):
                     return None                                 # ahead of real time: the speaker has plenty, wait
                 if avail <= 0:                                  # nothing new and the speaker is due: keep it fed
                     n = min(max_frames, int(0.1 * r.sr))

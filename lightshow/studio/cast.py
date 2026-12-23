@@ -20,6 +20,12 @@ from . import audiotrim
 # receiver as 705D30C6, the group itself CC1AD845. Anything else (Spotify, YouTube...) is someone else casting.
 OURS_OR_IDLE = {None, "", "E8C28D3C", "CC1AD845", "705D30C6"}
 
+# A speaker's word on its position can only come late (Wi-Fi, a busy speaker), never early: up to 3.6 s late, and
+# differently each second, on 2026-12-22. So the furthest along of the last few seconds' reports is believed.
+REPORTS_S = 8.0          # how long a report counts: a real stall the speaker never mentioned shows after this
+MOVED_S = 5.0            # further back than this is not lateness: the speaker was moved (a seek on a phone)
+ANSWERS_S = 3.0          # no report for this long (asked every second): the speaker is not answering
+
 CONTENT_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac", ".ogg": "audio/ogg",
                  ".m4a": "audio/mp4", ".aiff": "audio/aiff", ".aif": "audio/aiff", ".opus": "audio/ogg"}
 
@@ -44,6 +50,8 @@ class CastManager:
         self.media_path = ""       # local file behind the stream, for reloading at a new point
         self.media_root = ""       # stream URL without its start parameter
         self.title = ""
+        self._reports: list = []   # (when it came, its position minus that) of the last REPORTS_S, while playing
+        self._playing_since = None # when the first of an unbroken run of them came
         self.on_release = None     # called when the studio lets go of the speakers (Rooms.unmute_all)
 
     # -- discovery -----------------------------------------------------------------
@@ -181,11 +189,34 @@ class CastManager:
             # can be picked up where it stopped.
             self.state = state
             return
+        now = time.monotonic()
+        if state == "PLAYING":
+            when = self._furthest(when, now)
+        else:
+            self._forget_reports()
         self.last_time = when
-        self.last_at = time.monotonic()
+        self.last_at = now
         self.state = state
         if not self.duration and status.duration:
             self.duration = float(status.duration) + self.base
+
+    def _furthest(self, when: float, now: float) -> float:
+        """Where the speaker is now, from this report and those just before it (REPORTS_S)."""
+        ahead = when - now
+        if self._reports and max(a for _, a in self._reports) - ahead > MOVED_S:
+            self._forget_reports()
+        self._reports = [(t, a) for t, a in self._reports if now - t <= REPORTS_S] + [(now, ahead)]
+        if self._playing_since is None:
+            self._playing_since = now
+        best = max(a for _, a in self._reports)
+        return when if best <= ahead else best + now
+
+    def _forget_reports(self) -> None:
+        self._reports, self._playing_since = [], None
+
+    def answering(self) -> bool:
+        """Has the speaker said where it is lately? If not, its position is only a guess that it plays on."""
+        return time.monotonic() - self.last_at <= ANSWERS_S
 
     def load_media_failed(self, item, error_code) -> None:
         self.state = f"ERROR {error_code}"
@@ -223,6 +254,7 @@ class CastManager:
         url = self.media_root if exact <= 0 else f"{self.media_root}{sep}start={exact:.4f}"
         ctype = CONTENT_TYPES.get(os.path.splitext(self.media_path)[1].lower(), "audio/mpeg")
         self.media_url, self.base = url, exact
+        self._forget_reports()
         mc = self.cast.media_controller
         mc.play_media(url, ctype, title=self.title, autoplay=True)
         mc.block_until_active(timeout=15)
@@ -239,6 +271,10 @@ class CastManager:
             raise RuntimeError("not connected to a Cast device")
         self.media_root = self.media_path = ""
         self.media_url, self.title, self.base, self.duration = url, title, 0.0, 0.0
+        # (from here on: with the last stream's position still up, a speaker asking twice for this one looked like one
+        # that had lost it)
+        self._forget_reports()
+        self.last_time, self.last_at, self.state = 0.0, time.monotonic(), "BUFFERING"
         mc = self.cast.media_controller
         mc.play_media(url, content_type, title=title, stream_type="LIVE", autoplay=True)
         mc.block_until_active(timeout=15)
@@ -263,6 +299,7 @@ class CastManager:
         """Start a new stream at t rather than asking the speaker to find it."""
         t = max(0.0, t)
         if self.cast is None or not self.media_path:
+            self._forget_reports()
             self.last_time, self.last_at, self.base = 0.0, time.monotonic(), t
             return self.status()
         return self._load(t)
@@ -274,6 +311,7 @@ class CastManager:
             except Exception:  # noqa: BLE001
                 pass
         self.state = "IDLE"
+        self._forget_reports()
         self.base, self.last_time, self.last_at = 0.0, 0.0, time.monotonic()
         return self.status()
 
@@ -365,4 +403,5 @@ class CastManager:
         if self.cast is not None and self.cast.status is not None:
             vol = round(float(self.cast.status.volume_level), 2)
         return {"connected": self.cast is not None, "device": self.name, "state": self.state, "position": round(pos, 3),
-                "duration": self.duration, "volume": vol, "media_url": self.media_url}
+                "duration": self.duration, "volume": vol, "media_url": self.media_url,
+                "playing_for": round(time.monotonic() - self._playing_since, 1) if playing and self._playing_since is not None else 0.0}

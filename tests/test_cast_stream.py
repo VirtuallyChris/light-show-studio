@@ -45,6 +45,50 @@ class TestReserve(unittest.TestCase):
         self.assertEqual(s2.segments[-1][1], -1)
 
 
+class TestPause(unittest.TestCase):
+    """A paused speaker goes on downloading: what it is given then is heard after the music comes back."""
+
+    def _party(self, pauses, behind=6.0, total=80.0, step=0.05, tell=True):
+        clock = Clock()
+        relay = Relay(sr=1000, channels=1, capacity_s=300, clock=clock)
+        stream, block, paused = None, np.full((50, 1), 1000, np.int16), False
+        while clock.t < total:
+            clock.t += step
+            now_paused = any(a <= clock.t < a + d for a, d in pauses)
+            if stream and tell and now_paused != paused:
+                (stream.pause if now_paused else stream.resume)()
+            paused = now_paused
+            if not paused:
+                relay.write(block)
+            if stream is None and clock.t >= behind:
+                stream = relay.open_stream(0.0)
+            while stream and stream.read(4096, timeout=0):
+                pass
+        return sum(n for _, c, n in stream.segments if c < 0) / 1000
+
+    def test_no_silence_is_put_into_the_music_by_a_pause(self):
+        self.assertEqual(self._party([]), 0)
+        self.assertGreater(self._party([(30, 8), (55, 6)], tell=False), 7.0)      # (what was heard on 2026-12-22)
+        self.assertEqual(self._party([(30, 8), (55, 6)]), 0)
+
+    def test_the_output_tells_its_stream_even_when_the_speaker_does_not_answer(self):
+        from lightshow.studio.party import CastOutput
+
+        class Cast:
+            name = "Everywhere"
+            def play_stream(self, *a): pass
+            def status(self): return {"position": 0.0}
+            def pause(self): pass
+            def resume(self): raise TimeoutError("play timed out")
+        out = CastOutput(Cast(), lambda sid: f"http://x/{sid}")
+        out.start_stream(Relay(sr=1000, channels=2, capacity_s=10).open_stream(0.0))
+        out.pause()
+        self.assertIsNotNone(out.stream.paused_at)
+        with self.assertRaises(TimeoutError):
+            out.resume()
+        self.assertIsNone(out.stream.paused_at)                       # or it would run out 20 s later
+
+
 class TestReconnect(unittest.IsolatedAsyncioTestCase):
     async def test_a_speaker_that_comes_back_gets_a_clean_restart(self):
         import threading
@@ -72,7 +116,8 @@ class TestReconnect(unittest.IsolatedAsyncioTestCase):
         class Engine:
             def __init__(self):
                 self.lock, self.relay, self.log = threading.RLock(), relay, []
-                self.gate = type("G", (), {"paused": False})()
+                self.gate = type("G", (), {"paused": False, })()
+                self.clock = __import__("time").monotonic
                 self.cfg = type("C", (), {"target_delay": 45.0})()
                 self.output = CastOutput(Cast(), lambda sid: f"http://x/api/relay/stream.wav?sid={sid}", )
                 self.output.start_stream(relay.open_stream(10.0))
@@ -102,6 +147,11 @@ class TestReconnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(eng.output.sid, 2)                           # restarted, as a new stream
         self.assertEqual(eng.output.stream.cursor, 12_000)            # at the point the room had reached
         self.assertTrue(any("came back" in m for m in eng.log))
+        svc._restart_cast(eng.output, "1")                            # it had asked twice: one restart is enough
+        self.assertEqual(eng.output.sid, 2)
+        eng.speaker_answering, eng.where_stopped = lambda: False, lambda: 9.0
+        svc._restart_cast(eng.output, "2")                            # not answering: from where it was last heard, not where
+        self.assertEqual(eng.output.stream.cursor, 9_000)             # it would be had it played on
 
 
 if __name__ == "__main__":

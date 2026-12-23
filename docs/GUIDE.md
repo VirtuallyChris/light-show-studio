@@ -746,6 +746,11 @@ to start, a pause, a Wi-Fi hiccup). It then stays that far behind: no part of a 
 to catch up, as far as half an hour behind (the music it holds in memory). The next party
 starts at the usual distance again.
 
+**Where the distance comes from.** The studio holds a few seconds of music, then the speakers take their own
+time to start playing what they are sent (3 to 7 seconds for a group of Google speakers, depending on which of them
+leads it). `studio.log` says how it added up, about 20 seconds into a party, and says so again whenever the speakers
+stop to buffer or the room falls further behind.
+
 **Learning ahead: the room only seconds behind.** With spotDL installed (below),
 the studio learns every queued song before it plays, so the room needs to be only
 seconds behind Spotify instead of a whole song. For each song in the Spotify queue

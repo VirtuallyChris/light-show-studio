@@ -865,6 +865,7 @@ class TestSpeakerPause(unittest.TestCase):
         e = PartyEngine.__new__(PartyEngine)
         e.lock, e.streaming, e.show_moment_hold, e._streamed_at = threading.RLock(), True, False, -1e9
         e._paused_room, e._speaker_dropped, e._paused_at, e._resume_watch, e._heard_at = None, False, None, None, None
+        e._dry, e._delay_said, e.held_at = None, None, None
         self.now, self.room = 100.0, None
         e.gate, e.cfg, e.clock, e.log = SimpleNamespace(paused=False), SimpleNamespace(target_delay=5.0), lambda: self.now, []
         e.room_capture_time = lambda: self.room
@@ -919,6 +920,35 @@ class TestSpeakerPause(unittest.TestCase):
         self.assertEqual(self.calls, [("fresh stream", 46.0)])
         self.room = None                                               # and any other restart, its place unknown
         self.assertEqual(e.where_stopped(), 46.0)
+
+    def test_a_speaker_that_stopped_answering_restarts_from_where_it_was_last_heard(self):
+        """Off the network it is taken to play on: started again from there, what it never played was left out."""
+        e, cast = self.engine("PLAYING")
+        cast.answering = lambda: True
+        self.room = 46.0
+        e.keep_playing()
+        cast.answering, self.room = (lambda: False), 58.0              # (12 s on, by guess)
+        e.keep_playing()
+        self.assertEqual(e.where_stopped(), 46.0)
+
+    def test_the_log_says_how_far_behind_and_why_and_when_the_speakers_run_dry(self):
+        from types import SimpleNamespace
+        e, cast = self.engine("PLAYING")
+        e.output.stream = SimpleNamespace(opened_behind=6.0, sent=9000, relay=SimpleNamespace(sr=1000))
+        cast.status = lambda: {"position": 8.0}
+        e._streamed_at, self.room = self.now - 25.0, 48.0              # 12 s behind Spotify at 60
+        e.keep_playing()
+        self.assertEqual(e.log, ["the room is 12s behind Spotify: 6s when its stream began, 6s for the speakers to start"])
+        e.keep_playing()
+        self.assertEqual(len(e.log), 1)                                # said once
+        cast.state = "BUFFERING"
+        e.keep_playing()
+        self.now += 3.0
+        e.keep_playing()
+        cast.state, self.room = "PLAYING", 45.0
+        e.keep_playing()
+        self.assertEqual(e.log[1:], ["the speakers stopped to buffer for about 3s (they had been sent 1s more than they had played)",
+                                     "the room fell further behind: 12s -> 15s (the speakers waited, or Spotify was paused)"])
 
     def test_a_speaker_that_let_go_during_a_long_pause_restarts_where_the_room_stopped(self):
         e, cast = self.engine("PAUSED")
@@ -1084,7 +1114,7 @@ class TestPausedSpeakerAsksAgain(unittest.TestCase):
         eng.say = eng.log.append
         svc = PartyService.__new__(PartyService)
         svc.engine, svc._served = eng, {"s1": 30.0}
-        svc._restart_cast = lambda o: eng.log.append("RESTARTED")
+        svc._restart_cast = lambda o, sid='': eng.log.append("RESTARTED")
         return svc, eng, out
 
     def test_paused_it_is_left_be_and_restarts_with_the_music(self):

@@ -148,7 +148,13 @@ def wait_for_steady_clock(cast, log=print, timeout=20.0, window=2.5, tolerance=0
     that window gives an answer that is wrong by however early you asked, which
     is why two calibrations of the same speaker can disagree.
     """
+    from .cast import REPORTS_S
+
     deadline = time.monotonic() + timeout
+    # (its position is the furthest of the last REPORTS_S of reports: a first one that was too far along has to be
+    # out of them, or it would look steady and be wrong)
+    while time.monotonic() < deadline and float(cast.status().get("playing_for", REPORTS_S + 1)) <= REPORTS_S:
+        time.sleep(0.25)
     while time.monotonic() < deadline:
         t0 = time.monotonic()
         p0 = cast.status()["position"]

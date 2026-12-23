@@ -803,10 +803,24 @@ class CastOutput:
         pass                                              # the speaker pulls for itself
 
     def pause(self) -> None:
+        if self.stream:
+            self.stream.pause()
         self.cast.pause()
 
     def resume(self) -> None:
-        self.cast.resume()
+        try:
+            self.cast.resume()
+        finally:                                          # (not answering: the stream runs on all the same)
+            if self.stream:
+                self.stream.resume()
+
+    def answering(self) -> bool:
+        fn = getattr(self.cast, "answering", None)
+        return bool(fn()) if callable(fn) else True
+
+    def in_hand(self) -> float:
+        """Seconds of music sent to the speaker that it has not played yet."""
+        return self.stream.sent / self.stream.relay.sr - self.position() if self.stream else 0.0
 
     def stop(self) -> None:
         if self.stream:
@@ -923,6 +937,8 @@ class PartyEngine:
         self._speaker_dropped = False                  # the speaker ended its Cast session during that pause
         self._speakers_taken = False                   # another app (Spotify cast from a phone) has the speakers
         self._resume_watch = None                      # (when, room) at a resume: has the room moved on since?
+        self._dry: tuple | None = None                 # (since when, seconds in hand) the speakers stopped to buffer
+        self._delay_said: tuple | None = None          # (which stream, the delay last said for it)
         self._heard_at: float | None = None            # the capture time the speakers were last known to be playing
         self._duck_fresh = False                       # the music turned down or up while paused: a fresh stream on resume
         self._prep: dict = {}                          # the song about to begin, loaded ahead (_prepare)
@@ -1177,12 +1193,42 @@ class PartyEngine:
         behind: nothing of a song is ever left out to catch up (the user: "I don't want anything to skip, I'd
         rather it lag more and more"). It used to cut the end of each song to get back to the target delay;
         the speakers took 6 s to start the new stream, so it was as far behind again and cut the next one too."""
-        rc = self.room_capture_time()
+        rc = self.room_capture_time() if self.held_at is not None or self.speaker_answering() else None
         if rc is None:
             rc = self._heard_at
         if rc is None:
             rc = self.relay.capture_time - self.cfg.target_delay
         return max(self.relay.oldest_time, rc)
+
+    def speaker_answering(self) -> bool:
+        """Do the speakers still say where they are? A speaker off the network is taken to play on, so a stream
+        started again from there left out what it never played: then the place last heard from it counts."""
+        fn = getattr(self.output, "answering", None)
+        return bool(fn()) if callable(fn) else True
+
+    def _watch_speaker(self, state: str) -> None:
+        """Said in the log: how far behind the speakers settled and why, each time that grows, and each time they
+        ran dry, with what they had in hand (nothing was known of either after the night of 2026-12-22)."""
+        since = self.clock() - self._streamed_at
+        if state == "BUFFERING" and self._dry is None and self._delay_said and self._delay_said[0] is self.output.stream:
+            self._dry = (self.clock(), self.output.in_hand())
+        if state != "PLAYING":
+            return
+        if self._dry is not None:
+            (at, had), self._dry = self._dry, None
+            self.say(f"the speakers stopped to buffer for about {max(1.0, self.clock() - at):.0f}s (they had been sent {max(0.0, had):.0f}s more than "
+                     "they had played)")
+        if since < 20.0 or not self.speaker_answering() or self.room_capture_time() is None:
+            return
+        d, stream = self.delay(), self.output.stream
+        if self._delay_said is None or self._delay_said[0] is not stream:
+            held = getattr(stream, "opened_behind", None)
+            self._delay_said = (stream, d)
+            if held is not None:
+                self.say(f"the room is {d:.0f}s behind Spotify: {held:.0f}s when its stream began, {max(0.0, d - held):.0f}s for the speakers to start")
+        elif d - self._delay_said[1] >= 1.5:
+            self.say(f"the room fell further behind: {self._delay_said[1]:.0f}s -> {d:.0f}s (the speakers waited, or Spotify was paused)")
+            self._delay_said = (stream, d)
 
     def _open_stream(self, at: float) -> RelayStream:
         """A stream of the party from capture time `at` for the speakers (a virtual one is not paced)."""
@@ -1255,7 +1301,7 @@ class PartyEngine:
                 self._speaker_dropped = True              # paused long enough for the speaker to let go (_resume_output)
                 self.say("the speaker ended its Cast session during the pause: it restarts when the music does")
             if cast is None or not self.streaming or self.gate.paused or self.show_moment_hold or self.output.stream is None:
-                self._idle_seen = 0
+                self._idle_seen, self._dry = 0, None
                 return None
             # a plain resume (_resume_output) the speaker did not pick up: the room has not moved on since, so a
             # fresh stream from where it stopped (never a jump ahead: nothing of the song is lost)
@@ -1271,7 +1317,8 @@ class PartyEngine:
                     self.say("the speaker did not play on after the pause: a fresh stream from where the room stopped")
                     return "restarted the speaker after the pause"
             state = getattr(cast, "state", "")
-            if state == "PLAYING":
+            self._watch_speaker(state)
+            if state == "PLAYING" and self.speaker_answering():
                 rc = self.room_capture_time()
                 self._heard_at = rc if rc is not None else self._heard_at
             if state == "PAUSED":

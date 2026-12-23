@@ -10,12 +10,14 @@ import re
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import web
 
 from . import loopback
 from . import priority
 from . import webjson
+from .cast import REPORTS_S
 from .party import CastOutput, PartyEngine, PartyLibrary, PartyRunner, PartySettings, VirtualOutput
 from .loopback import Gate
 from .relay import Relay
@@ -100,6 +102,9 @@ class PartyService:
         self.moved_away = False                         # this party ended because Spotify moved to another device
         self._synced_start = None
         self._served: dict[str, float] = {}             # stream sid -> seconds of audio sent
+        # The speakers' stream is read on threads of its own: the shared ones are taken by pages waiting for the party's
+        # state, and that waits for up to 10 s while a speaker on bad Wi-Fi does not answer a pause.
+        self._stream_threads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="speaker-stream")
         self._found_genre: dict[str, dict] = {}         # track id -> what its analysis found (_found)
         self._art: dict = {}                            # album art relayed, by its URL
 
@@ -723,7 +728,9 @@ class PartyService:
         if not started or e.gate.paused or (started == self._synced_start and not (retry and time.monotonic() >= retry)):
             return
         status = getattr(self.studio.cast, "status", None)
-        if time.monotonic() - started < self.AUTO_SYNC_AFTER_S or not callable(status) or status().get("state") != "PLAYING":
+        st = status() if time.monotonic() - started >= self.AUTO_SYNC_AFTER_S and callable(status) else {}
+        # (its position settles over its first REPORTS_S of playing: measured before, the delay kept would be wrong)
+        if st.get("state") != "PLAYING" or st.get("playing_for", REPORTS_S + 1) <= REPORTS_S:
             return
         self._synced_start, self._syncing, self._sync_retry_at = started, True, 0.0
 
@@ -811,7 +818,7 @@ class PartyService:
                     eng.say("the speaker let go of the stream during the pause: it restarts when the music does")
                 raise web.HTTPGone()
             eng.say("the speaker lost its stream (Wi-Fi) and came back: restarting it where the room was")
-            threading.Thread(target=self._restart_cast, args=(out,), daemon=True).start()
+            threading.Thread(target=self._restart_cast, args=(out, sid), daemon=True).start()
             raise web.HTTPGone()
         served.setdefault(sid, 0.0)
         resp = web.StreamResponse(headers={"Content-Type": "audio/wav", "Cache-Control": "no-store", "Accept-Ranges": "none"})
@@ -821,7 +828,7 @@ class PartyService:
             await resp.write(stream.header())
             frame_bytes = 2 * stream.relay.channels
             while True:
-                data = await loop.run_in_executor(None, stream.read, 8192, 0.5)
+                data = await loop.run_in_executor(self._stream_threads, stream.read, 8192, 0.5)
                 if data is None:
                     continue
                 if not data:
@@ -833,15 +840,17 @@ class PartyService:
                 eng.say("the speaker's connection dropped (Wi-Fi)")
         return resp
 
-    def _restart_cast(self, out) -> None:
+    def _restart_cast(self, out, sid: str = "") -> None:
         e = self.engine
         if e is None or e.output is not out:
             return
         with e.lock:
+            if sid and str(out.sid) != sid:
+                return                                       # (it asked twice: restarted already)
             if e.gate.paused and not e.show_moment_hold:
                 e._speaker_dropped = True                    # (paused meanwhile: it restarts with the music)
                 return
-            rc = e.room_capture_time()
+            rc = e.room_capture_time() if getattr(e, "speaker_answering", lambda: True)() else None
             start = rc if rc is not None else e.where_stopped()
             out.start_stream(e.relay.open_stream(start))
             e._streamed_at = e.clock()                       # (keep_playing leaves a fresh stream to settle)
