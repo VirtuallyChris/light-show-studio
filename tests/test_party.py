@@ -99,7 +99,6 @@ class Sim:
             self.ticks += 1
             if self.ticks % 2 == 0:
                 self.engine.poll()
-                self.engine.keep_delay()
                 if not self.engine.streaming and self.engine.auto_start and self.engine.buffered() >= self.engine.cfg.target_delay:
                     self.engine.start_streaming()
             self.out.pump()
@@ -660,28 +659,25 @@ class TestEngine(unittest.TestCase):
         self.assertAlmostEqual(e.delay(), before, delta=1.0)                      # the room is as far behind as before
         self.assertEqual(sim.out.starts, 1)
 
-    def test_a_room_far_behind_catches_up_between_songs_not_in_one(self):
-        """The user: catch up only between songs, never in the middle of one (as after a doorbell)."""
+    def test_a_room_far_behind_stays_behind_and_nothing_is_skipped(self):
+        """The user: "I don't want anything to skip, I'd rather it lag more and more". It used to leave out the end
+        of a song to get back to the target delay, at every song change."""
         sim = Sim(self.dir, target=20.0, lag=0.25)
         sim.play(self.a, self.ta)
-        sim.run(46, analyse=False)                                   # streaming at 20 s behind, settled 20 s
+        sim.run(46, analyse=False)                                   # streaming at 20 s behind, settled
         e = sim.engine
         self.assertAlmostEqual(e.delay(), 20.0, delta=1.5)
-        e.cfg.target_delay = 5.0                                     # 20 s is now 15 past the target: too far
+        e.cfg.target_delay = 5.0                                     # 20 s is now 15 past the target
         starts = sim.out.starts
-        sim.run(10, analyse=False)
-        self.assertAlmostEqual(e.delay(), 20.0, delta=1.5)           # not in the middle of the song
-        self.assertEqual(sim.out.starts, starts)
-        self.assertTrue(any("catches up at the end of this song" in line for line in e.log))
-        sim.run(self.a["duration"] - 56, analyse=False)
-        sim.play(self.b, self.tb)                                    # the next song begins at the capture head
-        sim.run(14, analyse=False)
-        self.assertEqual(sim.out.starts, starts + 1)                 # once, as the room left the first song early
-        self.assertAlmostEqual(e.delay(), 6.0, delta=1.0)
-        self.assertEqual(e.state()["room"]["id"], self.tb.id)        # on the next song
-        self.assertTrue(any("caught up between songs" in line for line in e.log))
-        sim.run(10, analyse=False)
-        self.assertAlmostEqual(e.delay(), 6.0, delta=1.0)            # and it stays there
+        sim.run(self.a["duration"] - 46, analyse=False)
+        sim.play(self.b, self.tb)                                    # on into the next song, and well into it
+        sim.run(45, analyse=False)
+        self.assertEqual(sim.out.starts, starts)                     # the speakers kept their one stream
+        self.assertAlmostEqual(e.delay(), 20.0, delta=1.5)           # as far behind as it was
+        self.assertEqual(e.state()["room"]["id"], self.tb.id)        # and on the next song
+        played = [s for s in sim.out.stream.segments if s[1] >= 0]
+        for x, y in zip(played, played[1:]):
+            self.assertEqual(y[1], x[1] + x[2])                      # every moment recorded was handed to the speakers
 
     def test_a_saved_show_is_chosen_for_its_song(self):
         name = "The Synthetics - Test Tune 1"
@@ -868,7 +864,7 @@ class TestSpeakerPause(unittest.TestCase):
         cast = SimpleNamespace(state=state, resume=lambda: self.calls.append("resume"), name="Speaker")
         e = PartyEngine.__new__(PartyEngine)
         e.lock, e.streaming, e.show_moment_hold, e._streamed_at = threading.RLock(), True, False, -1e9
-        e._paused_room, e._speaker_dropped, e._paused_at, e._resume_watch = None, False, None, None
+        e._paused_room, e._speaker_dropped, e._paused_at, e._resume_watch, e._heard_at = None, False, None, None, None
         self.now, self.room = 100.0, None
         e.gate, e.cfg, e.clock, e.log = SimpleNamespace(paused=False), SimpleNamespace(target_delay=5.0), lambda: self.now, []
         e.room_capture_time = lambda: self.room
@@ -910,6 +906,19 @@ class TestSpeakerPause(unittest.TestCase):
         self.assertEqual(self.calls, ["fresh stream"])
         cast.state = "PLAYING"
         self.assertIsNone(e.keep_playing())
+
+    def test_stopped_on_the_speaker_it_carries_on_from_where_it_was_skipping_nothing(self):
+        """14 s behind with a 5 s target: it restarted 6 s behind, so 8 s of the song were lost."""
+        e, cast = self.engine("PLAYING")
+        e.output.start_stream = lambda stream: self.calls.append(("fresh stream", stream[1]))
+        self.room = 46.0                                               # (recorded up to 60 s)
+        self.assertIsNone(e.keep_playing())
+        cast.state, self.room = "IDLE", 3.0                            # stopped, its position reads 0: not a place to go back to
+        e.keep_playing()
+        self.assertEqual(e.keep_playing(), "restarted the speaker")
+        self.assertEqual(self.calls, [("fresh stream", 46.0)])
+        self.room = None                                               # and any other restart, its place unknown
+        self.assertEqual(e.where_stopped(), 46.0)
 
     def test_a_speaker_that_let_go_during_a_long_pause_restarts_where_the_room_stopped(self):
         e, cast = self.engine("PAUSED")
@@ -1391,7 +1400,7 @@ class TestShowMomentInTheStream(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
     def test_a_show_moment_rung_while_the_speakers_start_a_fresh_stream_still_plays_in_it(self):
-        """Rung 2 s after keep_delay gave the speakers a fresh stream: the room's place was not known yet, so the moment was played the old way (loaded on the speakers: a pause, the music back late, glitches)."""
+        """Rung 2 s after the speakers got a fresh stream: the room's place was not known yet, so the moment was played the old way (loaded on the speakers: a pause, the music back late, glitches)."""
         d = tempfile.mkdtemp()
         try:
             a, ta = song(128.0, 1)

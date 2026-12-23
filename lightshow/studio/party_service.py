@@ -210,7 +210,8 @@ class PartyService:
             body = {**body, "target_delay": float(self.load_config().get("party_fetch_delay", self.FETCH_DELAY_S))}
         if ahead and getattr(self.studio, "read_only", True) is False:
             self.warm_ahead()                                # (at once when they are loaded already)
-        relay = Relay(sr=44100, channels=2, capacity_s=600.0)
+        # half an hour held (some 300 MB, taken up as it fills): how far behind the room can fall with nothing skipped
+        relay = Relay(sr=44100, channels=2, capacity_s=1800.0)
         gate = Gate()
         cfg = PartySettings(target_delay=float(body.get("target_delay", 90.0)), max_gap=float(body.get("max_gap", 6.0)),
                           crossfade=max(0.0, min(12.0, float(body.get("crossfade", 0.0)))),
@@ -424,9 +425,9 @@ class PartyService:
                 old.stop()
                 e.output = new
                 if e.streaming:
-                    start = rc if rc is not None else max(e.relay.oldest_time, e.relay.capture_time - e.cfg.target_delay)
+                    start = rc if rc is not None else e.where_stopped()
                     new.start_stream(e.relay.open_stream(start, pace=not isinstance(new, VirtualOutput)))
-                    e._streamed_at = e.clock()               # (keep_delay leaves a fresh stream to settle)
+                    e._streamed_at = e.clock()               # (keep_playing leaves a fresh stream to settle)
                     if e.gate.paused:
                         new.pause()
                 self.mode = "spotify to " + new.name
@@ -717,7 +718,7 @@ class PartyService:
             return
         started = getattr(out, "started_at", 0.0)
         if getattr(e, "show_moment_hold", False) or (started and started == getattr(e, "no_sync_start", None)):
-            return                                       # a doorbell, the music back after it, a catch-up: no new delay
+            return                                       # a doorbell, the music back after it: no new delay
         retry = self._sync_retry_at
         if not started or e.gate.paused or (started == self._synced_start and not (retry and time.monotonic() >= retry)):
             return
@@ -841,9 +842,9 @@ class PartyService:
                 e._speaker_dropped = True                    # (paused meanwhile: it restarts with the music)
                 return
             rc = e.room_capture_time()
-            start = rc if rc is not None else max(e.relay.oldest_time, e.relay.capture_time - e.cfg.target_delay)
+            start = rc if rc is not None else e.where_stopped()
             out.start_stream(e.relay.open_stream(start))
-            e._streamed_at = e.clock()                       # (keep_delay leaves a fresh stream to settle)
+            e._streamed_at = e.clock()                       # (keep_playing leaves a fresh stream to settle)
             if e.gate.paused:
                 out.pause()
 

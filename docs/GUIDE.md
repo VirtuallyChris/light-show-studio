@@ -741,6 +741,11 @@ Spotify is only ever asked what a remote control could ask: what is playing, how
 far in, whether it is paused, what is queued. It is never asked for audio, and
 no audio is written to disk: it exists only in a rolling memory buffer.
 
+**Nothing is skipped.** The room can fall further behind as the night goes on (speakers slow
+to start, a pause, a Wi-Fi hiccup). It then stays that far behind: no part of a song is ever left out
+to catch up, as far as half an hour behind (the music it holds in memory). The next party
+starts at the usual distance again.
+
 **Learning ahead: the room only seconds behind.** With spotDL installed (below),
 the studio learns every queued song before it plays, so the room needs to be only
 seconds behind Spotify instead of a whole song. For each song in the Spotify queue

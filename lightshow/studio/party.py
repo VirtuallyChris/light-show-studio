@@ -916,16 +916,15 @@ class PartyEngine:
         self.streaming = False
         self.serial = 0
         self.flushes = 0
-        self._streamed_at = -1e9                       # when the speakers last got a fresh stream (keep_delay)
+        self._streamed_at = -1e9                       # when the speakers last got a fresh stream
         self._planned_level = None                     # the song whose next song's level is set ahead (plan_levels)
         self._paused_room: float | None = None         # where the room was when Spotify paused
         self._paused_at: float | None = None           # and when
         self._speaker_dropped = False                  # the speaker ended its Cast session during that pause
         self._speakers_taken = False                   # another app (Spotify cast from a phone) has the speakers
         self._resume_watch = None                      # (when, room) at a resume: has the room moved on since?
-        self._resumed_at = -1e9                        # when the speakers last just resumed (keep_delay waits)
+        self._heard_at: float | None = None            # the capture time the speakers were last known to be playing
         self._duck_fresh = False                       # the music turned down or up while paused: a fresh stream on resume
-        self._catch_up_said = False                    # keep_delay has said the room catches up at the end of this song
         self._prep: dict = {}                          # the song about to begin, loaded ahead (_prepare)
         self.error = ""
         self.auto_start = True            # begin streaming by itself once the buffer reaches the target
@@ -1172,50 +1171,26 @@ class PartyEngine:
                 self.output.stream.add_gap(self._quietest_near(jt.start), gap)
                 self.say(f"adding {gap:.1f}s between songs to grow the delay back ({self.delay():.0f}s of {self.cfg.target_delay:.0f}s)")
 
-    DRIFT_S = 5.0            # this far past the target delay, the room jumps back
-
-    def keep_delay(self) -> str | None:
-        """The delay only ever grew back (silence between songs, a pause, a doorbell, a speaker that stalled), never
-        shrank. Past the target by DRIFT_S the room catches up, but only between songs (the user: never in the
-        middle of one, as after a doorbell): it leaves out just enough of the end of the song it is in, the
-        excess, and plays the next one from its first beat, back at 1 s behind the target. It waits for the next
-        song to have begun at the capture head; already past where it should have left, it goes at once. Not
-        while paused or held by a moment, nor in the 20 s after the speakers got a fresh stream or resumed."""
-        with self.lock:
-            if not self.streaming or self.gate.paused or self.show_moment_hold or self.output.stream is None:
-                return None
-            if self.clock() - self._streamed_at < 20.0 or self.clock() - self._resumed_at < 20.0:
-                return None
-            d = self.delay()
-            if d <= self.cfg.target_delay + self.DRIFT_S:
-                self._catch_up_said = False
-                return None
-            rc = self.room_capture_time()
-            if rc is None:
-                return None
-            excess = d - (self.cfg.target_delay + 1.0)
-            here = self.track_at(rc)
-            nxt = next((t for t in self.tracks if t.start > rc + 0.5), None)
-            if nxt is None or rc < nxt.start - excess - 0.05:
-                if not self._catch_up_said:
-                    self._catch_up_said = True
-                    self.say(f"the room is {d:.0f}s behind: it catches up at the end of this song")
-                return None
-            self.output.start_stream(self._open_stream(max(self.relay.oldest_time, nxt.start)))
-            self._streamed_at, self._catch_up_said = self.clock(), False
-            self._quiet_start()
-            left = max(0.0, nxt.start - rc)
-            self.say(f"caught up between songs: the last {left:.0f}s of {here.track.label if here else 'the song'} left out, "
-                     f"{nxt.track.label} from its start ({d:.0f}s behind -> {d - left:.0f}s)")
-            return f"delay {d:.0f}s -> {d - left:.0f}s"
+    def where_stopped(self) -> float:
+        """Where the speakers' next stream carries on from: what the room hears now or, when they no longer say,
+        what it was last known to hear (keep_playing notes it every second). A room that falls behind stays
+        behind: nothing of a song is ever left out to catch up (the user: "I don't want anything to skip, I'd
+        rather it lag more and more"). It used to cut the end of each song to get back to the target delay;
+        the speakers took 6 s to start the new stream, so it was as far behind again and cut the next one too."""
+        rc = self.room_capture_time()
+        if rc is None:
+            rc = self._heard_at
+        if rc is None:
+            rc = self.relay.capture_time - self.cfg.target_delay
+        return max(self.relay.oldest_time, rc)
 
     def _open_stream(self, at: float) -> RelayStream:
         """A stream of the party from capture time `at` for the speakers (a virtual one is not paced)."""
         return self.relay.open_stream(at, pace=not isinstance(self.output, VirtualOutput))
 
     def _quiet_start(self) -> None:
-        """The stream just started is the room carrying on (a doorbell's song, the music back after it, a catch-up
-        between songs): the speaker's delay has not changed, so no sync check follows it (party_service
+        """The stream just started is the room carrying on (a doorbell's song, the music back
+        after it): the speaker's delay has not changed, so no sync check follows it (party_service
         _maybe_auto_sync). One ran 8 s into a doorbell, listening to its song, and again as the music came
         back, crunching the microphone's recording while the lights faded: they stuttered, the studio lagged."""
         self.no_sync_start = getattr(self.output, "started_at", None)
@@ -1228,7 +1203,7 @@ class PartyEngine:
     def _resume_output(self) -> None:
         """Spotify plays again: so does the room. A speaker left paused for a while ends its Cast session
         (it chimes as it does), or keeps it but takes half a minute to play again (a 9 minute pause: the room
-        sat silent, fell 36 s behind, and keep_delay jumped half a minute of the song): past RESUME_FRESH_S,
+        sat silent, fell 36 s behind, and the room then jumped half a minute of the song): past RESUME_FRESH_S,
         or with its session gone, it gets a fresh stream from where the room stopped (playing in a second or
         two, nothing skipped), and with it a new sync check (party_service._maybe_auto_sync). A short pause just
         resumes, watched by keep_playing."""
@@ -1239,7 +1214,7 @@ class PartyEngine:
             self._speaker_dropped, self._paused_room, self._paused_at, self._resume_watch = False, None, None, None
             return
         paused_for = self.clock() - self._paused_at if self._paused_at is not None else 0.0
-        at = self._paused_room if self._paused_room is not None else self.relay.capture_time - self.cfg.target_delay
+        at = self._paused_room if self._paused_room is not None else self.where_stopped()
         duck, self._duck_fresh = getattr(self, "_duck_fresh", False), False
         dropped = cast is not None and (self._speaker_dropped or getattr(cast, "state", "") not in self.SPEAKER_LIVE or paused_for > self.RESUME_FRESH_S)
         if dropped or (cast is not None and duck):
@@ -1254,7 +1229,6 @@ class PartyEngine:
                 self.say("the music was turned down or up during the pause: a fresh stream from where the room stopped")
         else:
             self.output.resume()
-            self._resumed_at = self.clock()                 # (keep_delay waits for it to settle)
             self._resume_watch = (self.clock(), at) if cast is not None else None
         self._speaker_dropped, self._paused_room, self._paused_at = False, None, None
 
@@ -1262,8 +1236,8 @@ class PartyEngine:
         """The speaker's own pause (tapped on the speaker, or the Cast controls on a phone) paused the party
         for everyone: it plays on at once. Pausing the party is Spotify's to do (the phone, the phone remote):
         then, as for a moment or the studio closing, the speakers are left paused. A speaker stopped there (its
-        session ended: the speaker's own "next", as there is no next) for 2 s gets a fresh stream, back at
-        the target delay. (Its "back" asks for the stream again: restarted where the room was, see
+        session ended: the speaker's own "next", as there is no next) for 2 s gets a fresh stream from where
+        the room stopped. (Its "back" asks for the stream again: restarted where the room was, see
         party_service.stream.)"""
         cast = getattr(self.output, "cast", None)
         taken = getattr(cast, "taken", None)
@@ -1297,6 +1271,9 @@ class PartyEngine:
                     self.say("the speaker did not play on after the pause: a fresh stream from where the room stopped")
                     return "restarted the speaker after the pause"
             state = getattr(cast, "state", "")
+            if state == "PLAYING":
+                rc = self.room_capture_time()
+                self._heard_at = rc if rc is not None else self._heard_at
             if state == "PAUSED":
                 self._idle_seen = 0
                 try:
@@ -1309,8 +1286,9 @@ class PartyEngine:
                 self._idle_seen = getattr(self, "_idle_seen", 0) + 1
                 if self._idle_seen >= 2:
                     self._idle_seen = 0
-                    to = self.cfg.target_delay + 1.0
-                    self.output.start_stream(self.relay.open_stream(max(self.relay.oldest_time, self.relay.capture_time - to), pace=True))
+                    # (stopped, a speaker reports 0: the place last heard, not what its position says now)
+                    at = self._heard_at if self._heard_at is not None else self.where_stopped()
+                    self.output.start_stream(self.relay.open_stream(max(self.relay.oldest_time, at), pace=True))
                     self._streamed_at = self.clock()
                     self.say("stopped on the speaker: playing again")
                     return "restarted the speaker"
@@ -1400,7 +1378,7 @@ class PartyEngine:
         if not self.streaming:
             return
         self.output.start_stream(self._open_stream(max(jt.start, self.relay.oldest_time)))
-        self._streamed_at = self.clock()
+        self._streamed_at, self._heard_at = self.clock(), None     # (asked for: not back to where the room was)
         self.flushes += 1
         self.say(f"skip: buffer flushed, the room joins {jt.track.name} now")
 
@@ -1457,7 +1435,7 @@ class PartyEngine:
                 # the speakers are starting a fresh stream this moment (the room's place not known yet): where
                 # it should be, not the old way (a doorbell rung 2 s after one played its song on the speakers,
                 # with a pause, music back late and glitches)
-                at = self._paused_room if self._paused_room is not None else self.relay.capture_time - self.cfg.target_delay
+                at = self._paused_room if self._paused_room is not None else self.where_stopped()
                 at = max(self.relay.oldest_time, at)
             sr = self.relay.sr
             fresh = self._open_stream(at)
@@ -1466,7 +1444,7 @@ class PartyEngine:
             self.show_moment_hold, self.show_moment_in_stream, self.music_back = True, True, False
             self.held_at = at                            # where the music picks up after the song
             self.output.start_stream(fresh)
-            self._streamed_at = self.clock()             # (keep_delay leaves a fresh stream alone while it settles)
+            self._streamed_at = self.clock()             # (keep_playing leaves a fresh stream alone while it settles)
             self._quiet_start()
             self.say("a moment: its song plays in the room's stream, the music holds where it is")
         self.relay.hold()                                # (what Spotify plays as it pauses: see Relay.hold)
@@ -1492,7 +1470,7 @@ class PartyEngine:
                     g = self.output.stream._gain_at(self.output.stream.sent)
                     fresh.fade(seconds, 1.0, start=g)
                 self.output.start_stream(fresh)
-                self._streamed_at = self.clock()             # (keep_delay leaves it to settle)
+                self._streamed_at = self.clock()             # (keep_playing leaves it to settle)
                 self._resume_watch = None
                 self._quiet_start()
                 how = "fading"
@@ -1564,7 +1542,7 @@ class PartyEngine:
                 if fade_in > 0:
                     fresh.fade(fade_in, 1.0, start=0.0)
                 self.output.start_stream(fresh)
-                self._streamed_at = self.clock()          # (keep_delay leaves it to settle)
+                self._streamed_at = self.clock()          # (keep_playing leaves it to settle)
                 self._resume_watch = None
                 self._quiet_start()
                 self.music_back = True
@@ -2030,7 +2008,6 @@ class PartyRunner:
             e = self.engine
             try:
                 e.poll()
-                e.keep_delay()
                 e.keep_playing()
                 e.plan_levels()
                 n += 1
