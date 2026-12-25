@@ -70,6 +70,15 @@ for (const type of ['gesturestart', 'gesturechange']) document.addEventListener(
     font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased;
   }
   button { cursor: pointer; }
+  /* A finger cannot select the page (rule 11): a press that lingered or a swipe that started on a word highlighted it.
+     Only what a guest would paste somewhere else can be: the song playing and those up next, its title and artist. A
+     field says text itself, or iOS may not take typing in it. Touch screens only: a mouse still selects as before. */
+  @media (hover: none) and (pointer: coarse) {
+    body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    input, textarea, [contenteditable], #now .np:not(.idle) .title, #now .artist, #next .title, #next .artist {
+      -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
+    }
+  }
   .scroller { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; }
   .main { max-width: 560px; margin: 0 auto; padding: 0 max(16px, env(safe-area-inset-right)) 24px max(16px, env(safe-area-inset-left)); }
   /* The header is outside what scrolls, a row above it in the column, in the same 560px as the page. (min-height
